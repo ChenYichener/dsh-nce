@@ -35,6 +35,8 @@ export function createContentOperations({
         ok: true,
         book: index.book,
         dataDir: dataRepository.dir,
+        /** Which fallback level won and why the earlier ones were skipped. */
+        dataset: dataRepository.dataset,
         storage,
         // Kept for older clients; points at whichever store is active.
         progressFile: storage.mode === 'sqlite' ? storage.dbFile : storage.legacyFile,

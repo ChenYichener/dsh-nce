@@ -210,6 +210,22 @@
 字母/组合规则；`minimalPairs` ≥ 15 对；`words` 尽量取自 wordbank（构建脚本可校验，查不到就删）。
 英文标注要准确，中文讲解口语化、面向零基础。
 
+## 4.1 数据集选址（运行期）
+
+插件启动时按 `DSH_NCE_DATA_DIR` → 插件目录 `data/` → `dsh-nce-data` 包三级选址，
+`src/host/config.js` 把两件事拆成两个函数，不要再合并：
+
+- **选路器** `probeLessonIndex(dir)` 宁严勿宽：`index.json` 必须能解析、顶层是对象、
+  `lessons` 为非空数组且每项带整数 `id`。否则**回退到下一级**。理由是不对称代价：
+  选路器误判「可用」会静默钉死这个目录、后面几级永不执行（面板零课程、零日志，
+  `0.1.0`「装好了但是空的」就是这个原因）；误判「不可用」只是多走一级。
+- **报告器** `resolveDataset()` 宁宽勿严：如实给出命中哪一级、该级课程数、
+  以及每个被跳过级的 `reason`（`missing` / `unreadable` / `unparseable` /
+  `not-an-index` / `no-lessons` / `package-absent`）。三级全废时报 `source: 'none'`，
+  不假装兜底的 `data/` 是好的。报告器从 `/api/info` 的 `dataset` 字段外露。
+
+误报 pass 才是假绿，误报 fail 只是难看 —— 两个位置的方向相反，所以不要共用一个谓词。
+
 ## 5. 校验
 
 `scripts/build-data.mjs` 结束打印：课程数、缺课、词库数、每课平均单词数；并写

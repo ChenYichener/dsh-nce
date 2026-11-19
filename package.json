@@ -83,6 +83,7 @@
     "test:paper-ui": "node scripts/test-paper-ui.mjs",
     "test:ai-grade": "node scripts/test-ai-grade.mjs",
     "test:host-domain": "node scripts/test-host-domain.mjs",
+    "test:config": "node scripts/test-config.mjs",
     "smoke:api": "node scripts/smoke-api.mjs",
     "test:lesson-page": "node scripts/test-lesson-page.mjs",
     "test:mistakes": "node scripts/test-mistakes.mjs",

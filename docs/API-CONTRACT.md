@@ -10,7 +10,7 @@
 
 | op | payload | 返回 |
 |---|---|---|
-| `info` | `{}` | `{ ok, book:{id,title,lessonCount,vocabTotal}, dataDir, storage:{mode:'sqlite'|'json', file, legacyFile, dbFile}, progressFile, wordCount, hasPhonetics, ttsEngine, translateHistory }` |
+| `info` | `{}` | `{ ok, book:{id,title,lessonCount,vocabTotal}, dataDir, dataset:{source:'env'|'bundled'|'package'|'none', dir, lessons, book, skipped:[{source,dir,reason}]}, storage:{mode:'sqlite'|'json', file, legacyFile, dbFile}, progressFile, wordCount, hasPhonetics, ttsEngine, translateHistory }` |
 | `progress/reset` | `{ confirm:'reset' }` | `{ ok, progress, storage }`（清空 SQLite 所有表或回退 JSON 文件；客户端未暴露入口） |
 | `index` | `{}` | `{ ok, index }`（= data/index.json） |
 | `lesson` | `{ id }` | `{ ok, lesson }`（= data/lessons/lesson-XXX.json，另加 `progress` 里该课状态与视频） |

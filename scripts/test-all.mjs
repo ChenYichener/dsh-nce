@@ -12,8 +12,10 @@
  *   9. 错题 AI 讲解 prompts/route (`test-explain`)
  *  10. AI-teacher grading parser/prompts (`test-ai-grade`)
  *  11. pure host domain units (`test-host-domain`)
- *  12. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
- *  13. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
+ *  12. dataset selector vs. reporter: bad `index.json` samples must fall through
+ *      instead of silently pinning the runtime (`test-config`)
+ *  13. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
+ *  14. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
  *
  * Usage: node scripts/test-all.mjs
  *
@@ -46,6 +48,7 @@ const steps = [
   { name: 'mistake AI explanation', args: ['scripts/test-explain.mjs'] },
   { name: 'AI grading', args: ['scripts/test-ai-grade.mjs'] },
   { name: 'host domain', args: ['scripts/test-host-domain.mjs'] },
+  { name: 'dataset resolution', args: ['scripts/test-config.mjs'] },
   { name: 'host API', args: ['scripts/smoke-api.mjs'], isolatedHome: true },
   { name: 'storefront screenshots', args: ['scripts/check-screenshots.mjs'] },
 ]

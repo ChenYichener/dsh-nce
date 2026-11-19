@@ -69,5 +69,5 @@ export function createDataRepository(config) {
     return wordLookupPromise
   }
 
-  return { dir: dataDir, loadIndex, loadLesson, loadWordbank, loadPhonetics, wordLookup }
+  return { dir: dataDir, dataset: config.dataset ?? null, loadIndex, loadLesson, loadWordbank, loadPhonetics, wordLookup }
 }

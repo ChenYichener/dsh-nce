@@ -28,7 +28,9 @@
  * Read-only adapter over the bundled NCE dataset and the derived word lookup.
  *
  * @typedef {object} DataRepository
- * @property {string} dir Path of the bundled `data/` directory (reported by `/api/info`).
+ * @property {string} dir Path of the resolved dataset directory (reported by `/api/info`).
+ * @property {{ source: string, dir: string, lessons: number, book: object | null, skipped: Array<{ source: string, dir: string | null, reason: string }> }} dataset
+ *   How that directory was chosen: winning fallback level, lesson count, and every level skipped with its reason.
  * @property {() => Promise<object>} loadIndex
  * @property {(id: number) => Promise<object>} loadLesson
  * @property {() => Promise<object>} loadWordbank
