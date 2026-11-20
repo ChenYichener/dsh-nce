@@ -226,6 +226,13 @@
 
 误报 pass 才是假绿，误报 fail 只是难看 —— 两个位置的方向相反，所以不要共用一个谓词。
 
+**还有一条顺序规则**：报告器不能排在一个会抛错的调用之后。`info()` 曾经先
+`await Promise.all([loadIndex(), loadWordbank()])` 再 `return { dataset }`——数据包真缺失时
+第一个 await 就抛，`/api/info` 答 500，那份 `source:'none'` + 原因清单**恰好在这一级失效时
+不可达**（单测直接调 `resolveDataset()` 所以永远绿）。现在两个 load 各自 `try/catch`，失败
+也返回 `dataset` 与 `dataErrors:{index, wordbank}`；`scripts/test-info-resilience.mjs` 把这个
+组合态钉住（`test-all` 第 13 步）。
+
 ## 5. 校验
 
 `scripts/build-data.mjs` 结束打印：课程数、缺课、词库数、每课平均单词数；并写

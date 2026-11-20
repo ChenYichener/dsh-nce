@@ -8,6 +8,26 @@
 import { lessonProgressOr } from '../domain/views.js'
 
 /**
+ * Run a dataset load without letting its rejection escape.
+ *
+ * `info()` is the operation a client (or a bug report) reads to find out *why*
+ * nothing renders. If a missing dataset raised here, that call would answer 500
+ * with no `dataset` — the report would be unreachable exactly at the level it
+ * is meant to explain. The reporter must never sit behind a call that throws.
+ *
+ * @template T
+ * @param {() => Promise<T>} load
+ * @returns {Promise<{ value: T | null, error: string | null }>}
+ */
+async function attempt(load) {
+  try {
+    return { value: await load(), error: null }
+  } catch (error) {
+    return { value: null, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/**
  * @param {{
  *   dataRepository: import('../ports.js').DataRepository,
  *   progressRepository: import('../ports.js').ProgressRepository,
@@ -27,16 +47,23 @@ export function createContentOperations({
 }) {
   return {
     async info() {
-      const [index, bank] = await Promise.all([dataRepository.loadIndex(), dataRepository.loadWordbank()])
+      // Neither load may reject: a dead dataset is *data* here, not an
+      // exception. `ok: true` stays, the failures travel in `dataErrors`.
+      const [index, bank] = await Promise.all([
+        attempt(() => dataRepository.loadIndex()),
+        attempt(() => dataRepository.loadWordbank()),
+      ])
       await progressRepository.ensureReady()
-      const words = Array.isArray(bank?.words) ? bank.words : []
+      const words = Array.isArray(bank.value?.words) ? bank.value.words : []
       const storage = progressRepository.storageInfo()
       return {
         ok: true,
-        book: index.book,
+        book: index.value?.book ?? null,
         dataDir: dataRepository.dir,
         /** Which fallback level won and why the earlier ones were skipped. */
         dataset: dataRepository.dataset,
+        /** Why the dataset could not be read, per file (`null` = it loaded). */
+        dataErrors: { index: index.error, wordbank: bank.error },
         storage,
         // Kept for older clients; points at whichever store is active.
         progressFile: storage.mode === 'sqlite' ? storage.dbFile : storage.legacyFile,

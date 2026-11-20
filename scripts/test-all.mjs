@@ -49,6 +49,7 @@ const steps = [
   { name: 'AI grading', args: ['scripts/test-ai-grade.mjs'] },
   { name: 'host domain', args: ['scripts/test-host-domain.mjs'] },
   { name: 'dataset resolution', args: ['scripts/test-config.mjs'] },
+  { name: 'info resilience', args: ['scripts/test-info-resilience.mjs'] },
   { name: 'host API', args: ['scripts/smoke-api.mjs'], isolatedHome: true },
   { name: 'storefront screenshots', args: ['scripts/check-screenshots.mjs'] },
 ]
