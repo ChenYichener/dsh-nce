@@ -147,7 +147,7 @@ function LessonPage(props) {
         title: `没有第 ${lessonId} 课`,
         text: '课程编号超出本书范围，或者这一课的数据还没有生成。',
       })
-      : h(ErrorBox, { error: lessonState.error, title: '课程加载失败', onRetry: lessonState.reload }))
+      : h(DatasetErrorBox, { error: lessonState.error, title: '课程加载失败', onRetry: lessonState.reload }))
   }
 
   if (lesson === null) {

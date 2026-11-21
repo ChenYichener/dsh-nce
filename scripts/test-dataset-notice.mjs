@@ -1,0 +1,148 @@
+/**
+ * Dataset notice tests: what a learner reads when the data is dead.
+ *
+ * `DatasetDiagnosis()` lives in `src/client/01-domain.js` (pure: no React, no
+ * DOM, no fetch), so it is evaluated here directly and fed hand-written
+ * `/api/info` payloads. The point of the test is the *rendered text*, not the
+ * shape: the panel used to show a bare `ENOENT: no such file or directory`
+ * because the host reported a dead dataset only through a 500 (fixed in P3-3),
+ * and because no view ever read that report back.
+ *
+ * Two boundaries are pinned here:
+ *   - a healthy payload returns `null` (callers keep their plain error box), so
+ *     a working install never sees a "you must reinstall" notice;
+ *   - an unreadable payload returns `null` too, so an older host (0.1.1 has no
+ *     `dataErrors` and answers 500) degrades instead of inventing a diagnosis.
+ *
+ * Usage: node scripts/test-dataset-notice.mjs
+ */
+import assert from 'node:assert/strict'
+import { promises as fs } from 'node:fs'
+import path from 'node:path'
+import vm from 'node:vm'
+import { fileURLToPath } from 'node:url'
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const domainPath = path.join(root, 'src/client/01-domain.js')
+
+let checks = 0
+
+function ok(name, condition, detail) {
+  checks += 1
+  assert.ok(condition, `${name}${detail === undefined ? '' : ` — ${detail}`}`)
+}
+
+function equal(name, actual, expected) {
+  checks += 1
+  assert.equal(actual, expected, `${name}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
+}
+
+const domainCode = await fs.readFile(domainPath, 'utf8')
+// Plain-script fragment (no exports), so evaluate it the way
+// scripts/test-client-load.mjs evaluates the bundle: in a throwaway `node:vm`
+// context, never via string-to-code constructors.
+const sandbox = {}
+vm.runInNewContext(`${domainCode}\nthis.DatasetDiagnosis = DatasetDiagnosis\nthis.DatasetClip = DatasetClip`, sandbox)
+const { DatasetDiagnosis, DatasetClip } = sandbox
+
+const text = (value) => JSON.stringify(value)
+
+// ---------------------------------------------------------------------------
+// 1. Nothing to say: healthy data, missing payload, unreadable payload
+// ---------------------------------------------------------------------------
+
+const healthy = {
+  ok: true,
+  dataset: { source: 'bundled', dir: '/pkg/data', lessons: 144, book: { lessonCount: 144 }, skipped: [] },
+  dataErrors: { index: null, wordbank: null },
+}
+equal('healthy dataset yields no notice', DatasetDiagnosis(healthy), null)
+equal('healthy payload without the optional skipped list still yields no notice',
+  DatasetDiagnosis({ dataset: { source: 'package' }, dataErrors: { index: null, wordbank: null } }), null)
+equal('wordbank-only failure is not a dataset notice',
+  DatasetDiagnosis({ dataset: { source: 'package' }, dataErrors: { index: null, wordbank: 'boom' } }), null)
+equal('missing payload (old host answers 500) yields no notice', DatasetDiagnosis(undefined), null)
+equal('null payload yields no notice', DatasetDiagnosis(null), null)
+equal('non-object payload yields no notice', DatasetDiagnosis('数据包没了'), null)
+equal('empty object yields no notice', DatasetDiagnosis({}), null)
+
+// ---------------------------------------------------------------------------
+// 2. All three levels failed: the P3-3 payload, in the learner's words
+// ---------------------------------------------------------------------------
+
+const allDead = {
+  ok: true,
+  book: null,
+  dataDir: '/pkg/data',
+  dataset: {
+    source: 'none',
+    dir: '/pkg/data',
+    lessons: 0,
+    book: null,
+    skipped: [
+      { source: 'env', dir: null, reason: 'missing' },
+      { source: 'bundled', dir: '/pkg/data', reason: 'missing' },
+      { source: 'package', dir: null, reason: 'package-absent' },
+    ],
+  },
+  dataErrors: {
+    index: "ENOENT: no such file or directory, open '/pkg/data/index.json'",
+    wordbank: "ENOENT: no such file or directory, open '/pkg/data/wordbank.json'",
+  },
+}
+const dead = DatasetDiagnosis(allDead)
+ok('dead dataset produces a notice', dead !== null)
+equal('dead dataset title says the data did not load', dead.title, '课程数据没有加载出来')
+ok('dead dataset summary blames the three levels', dead.summary.includes('三级回退'), dead.summary)
+equal('dead dataset keeps the raw error as the muted detail',
+  dead.detail, "ENOENT: no such file or directory, open '/pkg/data/index.json'")
+ok('every skipped level is named in the learner\'s words',
+  dead.steps.includes('环境变量 DSH_NCE_DATA_DIR：这里没有 index.json')
+  && dead.steps.includes('插件自带 data/：这里没有 index.json')
+  && dead.steps.includes('dsh-nce-data 数据包：依赖包没有安装'),
+  text(dead.steps))
+ok('the wordbank failure is reported too',
+  dead.steps.some((step) => step.startsWith('单词数据：') && step.includes('wordbank.json')), text(dead.steps))
+ok('the notice ends with a fix and a report path',
+  dead.steps.some((step) => step.includes('dsh plugin remove dsh-nce'))
+  && dead.steps.some((step) => step.includes('dsh-nce-data'))
+  && dead.steps.some((step) => step.includes('GitHub issue')),
+  text(dead.steps))
+ok('the fix comes last so the reason is read first',
+  dead.steps.at(-2).includes('修法') && dead.steps.at(-1).includes('GitHub issue'),
+  text(dead.steps))
+
+// ---------------------------------------------------------------------------
+// 3. Index unreadable although startup found a level: the "moved after boot" case
+// ---------------------------------------------------------------------------
+
+const movedAfterBoot = DatasetDiagnosis({
+  dataset: { source: 'bundled', dir: '/pkg/data', lessons: 144, skipped: [] },
+  dataErrors: { index: 'EACCES: permission denied', wordbank: null },
+})
+ok('an unreadable index still produces a notice', movedAfterBoot !== null)
+ok('that notice does not claim all three levels failed',
+  !movedAfterBoot.summary.includes('三级回退') && movedAfterBoot.summary.includes('启动之后'), movedAfterBoot.summary)
+equal('that notice keeps the raw error', movedAfterBoot.detail, 'EACCES: permission denied')
+ok('an unreadable index still carries the fix', movedAfterBoot.steps.some((step) => step.includes('修法')))
+
+// ---------------------------------------------------------------------------
+// 4. Forward compatibility and clipping
+// ---------------------------------------------------------------------------
+
+const unknown = DatasetDiagnosis({
+  dataset: { source: 'none', skipped: [{ source: 'weird', reason: 'mystery' }] },
+  dataErrors: {},
+})
+ok('an unknown source/reason is echoed instead of dropped',
+  unknown.steps.includes('weird：mystery'), text(unknown.steps))
+equal('an empty dataErrors object is not an error', unknown.detail, null)
+
+const longPath = `ENOENT: no such file or directory, open '/Users/${'x'.repeat(300)}/data/index.json'`
+const clipped = DatasetClip(longPath)
+ok('a long path is clipped for display', clipped.length <= 141, `${clipped.length} chars`)
+ok('the clip is marked', clipped.endsWith('…'))
+equal('a short message is untouched', DatasetClip('  EACCES:   denied '), 'EACCES: denied')
+equal('DatasetClip tolerates a non-string', DatasetClip(undefined), '')
+
+console.log(`test-dataset-notice: ok — ${checks} checks passed`)

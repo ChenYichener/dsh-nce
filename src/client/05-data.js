@@ -45,6 +45,15 @@ function usePhonetics() {
   return useRemote('phonetics')
 }
 
+/**
+ * `/api/info`: which dataset level won, and why the skipped ones lost.
+ * Only mounted by views that already failed to load, so a healthy install pays
+ * no extra request — and `useRemote` caches it per page load regardless.
+ */
+function useInfo() {
+  return useRemote('info')
+}
+
 const lessonCache = new Map()
 
 function useLesson(id) {

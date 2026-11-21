@@ -193,12 +193,41 @@ function Loading(props) {
 }
 
 function ErrorBox(props) {
+  const steps = Array.isArray(props.steps) ? props.steps : []
+  const detail = typeof props.detail === 'string' && props.detail !== '' ? props.detail : null
   return h('div', { className: 'nce-errorbox' },
     h('div', { className: 'nce-errorbox-icon' }, Icon('info', 18)),
     h('div', { className: 'nce-errorbox-body' },
       h('div', { className: 'nce-errorbox-title' }, props.title ?? '加载失败'),
-      h('p', { className: 'nce-errorbox-text' }, errorMessage(props.error, props.text ?? '请稍后重试'))),
+      h('p', { className: 'nce-errorbox-text' }, errorMessage(props.error, props.text ?? '请稍后重试')),
+      detail !== null ? h('p', { className: 'nce-errorbox-detail' }, detail) : null,
+      steps.length > 0
+        ? h('ul', { className: 'nce-errorbox-steps' }, steps.map((step, index) => h('li', { key: index }, step)))
+        : null),
     props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null)
+}
+
+/**
+ * Error box for a load that failed *because the dataset is dead*.
+ *
+ * The raw error (`ENOENT: open '…/data/index.json'`) is true but useless to a
+ * learner. `/api/info` survives exactly this failure, so ask it which levels
+ * were tried and why each lost, then say what to do about it. When the payload
+ * is missing (an older host, a dead route) this degrades to the plain box.
+ */
+function DatasetErrorBox(props) {
+  const infoState = useInfo()
+  const diagnosis = DatasetDiagnosis(infoState.data)
+  if (diagnosis === null) {
+    return h(ErrorBox, { error: props.error, title: props.title, onRetry: props.onRetry })
+  }
+  return h(ErrorBox, {
+    title: diagnosis.title,
+    text: diagnosis.summary,
+    detail: diagnosis.detail ?? '',
+    steps: diagnosis.steps,
+    onRetry: props.onRetry,
+  })
 }
 
 function Stat(props) {

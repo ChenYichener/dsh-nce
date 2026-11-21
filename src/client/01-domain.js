@@ -170,3 +170,75 @@ function videoEmbedUrl(rawUrl) {
 function LessonArray(value) {
   return Array.isArray(value) ? value : []
 }
+
+// ---- dataset health (the client view of `/api/info`) ----------------------
+//
+// `/api/info` is the only op that still answers when the dataset is dead (see
+// P3-3): it carries `dataset.source:'none'` plus a `dataErrors` entry per file.
+// Those helpers turn that payload into the two things a stuck learner needs —
+// what broke, and what to do — instead of a bare `ENOENT: no such file`. Pure
+// on purpose (no fetch, no React) so the notice can be unit-tested directly.
+
+/** Why the host skipped a fallback level, in the learner's words. */
+const DATASET_SKIP_REASONS = {
+  missing: '这里没有 index.json',
+  unreadable: '文件读不出来（权限或已损坏）',
+  unparseable: 'index.json 不是合法 JSON',
+  'not-an-index': 'index.json 里没有 lessons 数组',
+  'no-lessons': 'index.json 的 lessons 是空的',
+  'package-absent': '依赖包没有安装',
+}
+
+/** The three levels the host tries, in its own order. */
+const DATASET_SOURCE_LABELS = {
+  env: '环境变量 DSH_NCE_DATA_DIR',
+  bundled: '插件自带 data/',
+  package: 'dsh-nce-data 数据包',
+}
+
+/** One long path/stack line must not push the fix off the screen. */
+const DATASET_DETAIL_MAX = 140
+
+function DatasetClip(message) {
+  const text = String(message ?? '').replace(/\s+/g, ' ').trim()
+  return text.length > DATASET_DETAIL_MAX ? `${text.slice(0, DATASET_DETAIL_MAX)}…` : text
+}
+
+/**
+ * Turn an `/api/info` payload into a diagnosis, or `null` when the dataset is
+ * healthy — or when there is no payload yet (an older host answers 500, so
+ * callers then keep their plain error box).
+ *
+ * @param {unknown} info
+ * @returns {null | { title: string, summary: string, detail: string | null, steps: string[] }}
+ */
+function DatasetDiagnosis(info) {
+  if (info === null || typeof info !== 'object') return null
+  const dataset = info.dataset !== null && typeof info.dataset === 'object' ? info.dataset : null
+  const errors = info.dataErrors !== null && typeof info.dataErrors === 'object' ? info.dataErrors : null
+  const indexError = errors !== null && typeof errors.index === 'string' && errors.index !== '' ? errors.index : null
+  const bankError = errors !== null && typeof errors.wordbank === 'string' && errors.wordbank !== '' ? errors.wordbank : null
+  const empty = dataset !== null && dataset.source === 'none'
+  // The index is the panel's only way in: if it cannot be read now, nothing
+  // renders, whatever the startup probe said.
+  if (!empty && indexError === null) return null
+
+  const skipped = dataset !== null && Array.isArray(dataset.skipped) ? dataset.skipped : []
+  const steps = skipped.map((level) => {
+    const source = DATASET_SOURCE_LABELS[level?.source] ?? String(level?.source ?? '未知位置')
+    const reason = DATASET_SKIP_REASONS[level?.reason] ?? String(level?.reason ?? '原因未知')
+    return `${source}：${reason}`
+  })
+  if (bankError !== null) steps.push(`单词数据：${DatasetClip(bankError)}`)
+  steps.push('修法：先 `dsh plugin remove dsh-nce` 再 `dsh plugin add dsh-nce`，确认依赖 dsh-nce-data 一起装上了。')
+  steps.push('还是打不开，把上面几行贴到 GitHub issue（搜 dsh-nce）就能定位。')
+
+  return {
+    title: '课程数据没有加载出来',
+    summary: empty
+      ? '三级回退全部失败：插件自带 data/、dsh-nce-data 数据包、DSH_NCE_DATA_DIR 都没有可用的课程索引。'
+      : '课程索引在启动之后读不到了，文件可能被移动或删除。',
+    detail: indexError === null ? null : DatasetClip(indexError),
+    steps,
+  }
+}

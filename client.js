@@ -262,6 +262,78 @@ function LessonArray(value) {
   return Array.isArray(value) ? value : []
 }
 
+// ---- dataset health (the client view of `/api/info`) ----------------------
+//
+// `/api/info` is the only op that still answers when the dataset is dead (see
+// P3-3): it carries `dataset.source:'none'` plus a `dataErrors` entry per file.
+// Those helpers turn that payload into the two things a stuck learner needs —
+// what broke, and what to do — instead of a bare `ENOENT: no such file`. Pure
+// on purpose (no fetch, no React) so the notice can be unit-tested directly.
+
+/** Why the host skipped a fallback level, in the learner's words. */
+const DATASET_SKIP_REASONS = {
+  missing: '这里没有 index.json',
+  unreadable: '文件读不出来（权限或已损坏）',
+  unparseable: 'index.json 不是合法 JSON',
+  'not-an-index': 'index.json 里没有 lessons 数组',
+  'no-lessons': 'index.json 的 lessons 是空的',
+  'package-absent': '依赖包没有安装',
+}
+
+/** The three levels the host tries, in its own order. */
+const DATASET_SOURCE_LABELS = {
+  env: '环境变量 DSH_NCE_DATA_DIR',
+  bundled: '插件自带 data/',
+  package: 'dsh-nce-data 数据包',
+}
+
+/** One long path/stack line must not push the fix off the screen. */
+const DATASET_DETAIL_MAX = 140
+
+function DatasetClip(message) {
+  const text = String(message ?? '').replace(/\s+/g, ' ').trim()
+  return text.length > DATASET_DETAIL_MAX ? `${text.slice(0, DATASET_DETAIL_MAX)}…` : text
+}
+
+/**
+ * Turn an `/api/info` payload into a diagnosis, or `null` when the dataset is
+ * healthy — or when there is no payload yet (an older host answers 500, so
+ * callers then keep their plain error box).
+ *
+ * @param {unknown} info
+ * @returns {null | { title: string, summary: string, detail: string | null, steps: string[] }}
+ */
+function DatasetDiagnosis(info) {
+  if (info === null || typeof info !== 'object') return null
+  const dataset = info.dataset !== null && typeof info.dataset === 'object' ? info.dataset : null
+  const errors = info.dataErrors !== null && typeof info.dataErrors === 'object' ? info.dataErrors : null
+  const indexError = errors !== null && typeof errors.index === 'string' && errors.index !== '' ? errors.index : null
+  const bankError = errors !== null && typeof errors.wordbank === 'string' && errors.wordbank !== '' ? errors.wordbank : null
+  const empty = dataset !== null && dataset.source === 'none'
+  // The index is the panel's only way in: if it cannot be read now, nothing
+  // renders, whatever the startup probe said.
+  if (!empty && indexError === null) return null
+
+  const skipped = dataset !== null && Array.isArray(dataset.skipped) ? dataset.skipped : []
+  const steps = skipped.map((level) => {
+    const source = DATASET_SOURCE_LABELS[level?.source] ?? String(level?.source ?? '未知位置')
+    const reason = DATASET_SKIP_REASONS[level?.reason] ?? String(level?.reason ?? '原因未知')
+    return `${source}：${reason}`
+  })
+  if (bankError !== null) steps.push(`单词数据：${DatasetClip(bankError)}`)
+  steps.push('修法：先 `dsh plugin remove dsh-nce` 再 `dsh plugin add dsh-nce`，确认依赖 dsh-nce-data 一起装上了。')
+  steps.push('还是打不开，把上面几行贴到 GitHub issue（搜 dsh-nce）就能定位。')
+
+  return {
+    title: '课程数据没有加载出来',
+    summary: empty
+      ? '三级回退全部失败：插件自带 data/、dsh-nce-data 数据包、DSH_NCE_DATA_DIR 都没有可用的课程索引。'
+      : '课程索引在启动之后读不到了，文件可能被移动或删除。',
+    detail: indexError === null ? null : DatasetClip(indexError),
+    steps,
+  }
+}
+
   // ---------------------------------------------------------------------
   // 02-persistence.js
   // ---------------------------------------------------------------------
@@ -796,6 +868,15 @@ function usePhonetics() {
   return useRemote('phonetics')
 }
 
+/**
+ * `/api/info`: which dataset level won, and why the skipped ones lost.
+ * Only mounted by views that already failed to load, so a healthy install pays
+ * no extra request — and `useRemote` caches it per page load regardless.
+ */
+function useInfo() {
+  return useRemote('info')
+}
+
 const lessonCache = new Map()
 
 function useLesson(id) {
@@ -1154,12 +1235,41 @@ function Loading(props) {
 }
 
 function ErrorBox(props) {
+  const steps = Array.isArray(props.steps) ? props.steps : []
+  const detail = typeof props.detail === 'string' && props.detail !== '' ? props.detail : null
   return h('div', { className: 'nce-errorbox' },
     h('div', { className: 'nce-errorbox-icon' }, Icon('info', 18)),
     h('div', { className: 'nce-errorbox-body' },
       h('div', { className: 'nce-errorbox-title' }, props.title ?? '加载失败'),
-      h('p', { className: 'nce-errorbox-text' }, errorMessage(props.error, props.text ?? '请稍后重试'))),
+      h('p', { className: 'nce-errorbox-text' }, errorMessage(props.error, props.text ?? '请稍后重试')),
+      detail !== null ? h('p', { className: 'nce-errorbox-detail' }, detail) : null,
+      steps.length > 0
+        ? h('ul', { className: 'nce-errorbox-steps' }, steps.map((step, index) => h('li', { key: index }, step)))
+        : null),
     props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null)
+}
+
+/**
+ * Error box for a load that failed *because the dataset is dead*.
+ *
+ * The raw error (`ENOENT: open '…/data/index.json'`) is true but useless to a
+ * learner. `/api/info` survives exactly this failure, so ask it which levels
+ * were tried and why each lost, then say what to do about it. When the payload
+ * is missing (an older host, a dead route) this degrades to the plain box.
+ */
+function DatasetErrorBox(props) {
+  const infoState = useInfo()
+  const diagnosis = DatasetDiagnosis(infoState.data)
+  if (diagnosis === null) {
+    return h(ErrorBox, { error: props.error, title: props.title, onRetry: props.onRetry })
+  }
+  return h(ErrorBox, {
+    title: diagnosis.title,
+    text: diagnosis.summary,
+    detail: diagnosis.detail ?? '',
+    steps: diagnosis.steps,
+    onRetry: props.onRetry,
+  })
 }
 
 function Stat(props) {
@@ -1405,6 +1515,12 @@ addCss(`
   .nce-errorbox-body { flex: 1; min-width: 0; }
   .nce-errorbox-title { font-size: 12.5px; font-weight: 600; }
   .nce-errorbox-text { margin: 2px 0 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); word-break: break-word; }
+  .nce-errorbox-detail {
+    margin: 4px 0 0; font: 11px/1.5 ui-monospace, Menlo, monospace;
+    color: var(--dsw-alias-label-tertiary, #7b818a); word-break: break-all;
+  }
+  .nce-errorbox-steps { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-errorbox-steps > li { margin: 2px 0; word-break: break-word; }
 
   .nce-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.18)); }
   .nce-tabs-item {
@@ -6570,7 +6686,7 @@ function LessonPage(props) {
         title: `没有第 ${lessonId} 课`,
         text: '课程编号超出本书范围，或者这一课的数据还没有生成。',
       })
-      : h(ErrorBox, { error: lessonState.error, title: '课程加载失败', onRetry: lessonState.reload }))
+      : h(DatasetErrorBox, { error: lessonState.error, title: '课程加载失败', onRetry: lessonState.reload }))
   }
 
   if (lesson === null) {
@@ -7172,7 +7288,7 @@ function HomePage() {
     return h('div', { className: 'nce-course' }, h(Loading, { text: '正在读取课程数据…' }))
   }
   if (indexState.error !== null && index === null) {
-    return h('div', { className: 'nce-course' }, h(ErrorBox, { error: indexState.error, onRetry: indexState.reload }))
+    return h('div', { className: 'nce-course' }, h(DatasetErrorBox, { error: indexState.error, onRetry: indexState.reload }))
   }
 
   return h('div', { className: 'nce-course' },
@@ -7546,7 +7662,7 @@ function WordsPage() {
   }
   if (bankState.error !== null && bank === null) {
     return h('div', { className: 'nce-wrap' },
-      h(ErrorBox, { error: bankState.error, onRetry: bankState.reload }))
+      h(DatasetErrorBox, { error: bankState.error, onRetry: bankState.reload }))
   }
 
   const activeFilters = query.trim() !== '' || lesson !== 'all' || filter !== 'all'

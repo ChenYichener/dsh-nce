@@ -199,7 +199,7 @@ function WordsPage() {
   }
   if (bankState.error !== null && bank === null) {
     return h('div', { className: 'nce-wrap' },
-      h(ErrorBox, { error: bankState.error, onRetry: bankState.reload }))
+      h(DatasetErrorBox, { error: bankState.error, onRetry: bankState.reload }))
   }
 
   const activeFilters = query.trim() !== '' || lesson !== 'all' || filter !== 'all'

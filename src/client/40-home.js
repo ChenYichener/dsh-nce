@@ -165,7 +165,7 @@ function HomePage() {
     return h('div', { className: 'nce-course' }, h(Loading, { text: '正在读取课程数据…' }))
   }
   if (indexState.error !== null && index === null) {
-    return h('div', { className: 'nce-course' }, h(ErrorBox, { error: indexState.error, onRetry: indexState.reload }))
+    return h('div', { className: 'nce-course' }, h(DatasetErrorBox, { error: indexState.error, onRetry: indexState.reload }))
   }
 
   return h('div', { className: 'nce-course' },

@@ -128,6 +128,12 @@ addCss(`
   .nce-errorbox-body { flex: 1; min-width: 0; }
   .nce-errorbox-title { font-size: 12.5px; font-weight: 600; }
   .nce-errorbox-text { margin: 2px 0 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); word-break: break-word; }
+  .nce-errorbox-detail {
+    margin: 4px 0 0; font: 11px/1.5 ui-monospace, Menlo, monospace;
+    color: var(--dsw-alias-label-tertiary, #7b818a); word-break: break-all;
+  }
+  .nce-errorbox-steps { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-errorbox-steps > li { margin: 2px 0; word-break: break-word; }
 
   .nce-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.18)); }
   .nce-tabs-item {
