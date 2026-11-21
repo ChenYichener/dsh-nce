@@ -226,7 +226,7 @@ npm test                   # 全套测试（会先重建 client.js）
 | `npm run test:host-domain`, `test:lesson-page` | SRS、进度归一化与解锁规则，单课一页式布局 |
 | `npm run test:mistakes`, `npm run smoke:api` | 错题本存储 / 页面；用隔离 `HOME` 跑全部 `/dsh-nce/api` op |
 
-`npm test` 共 12 步，最后一步用临时 `HOME` 启动 host API，不会碰你真实的
+`npm test` 依次跑上面全部步骤，最后用临时 `HOME` 启动 host API，不会碰你真实的
 `~/.dsh/dsh-nce` 学习数据。全新克隆请先构建数据集（`npm run build:data`），
 否则依赖数据的步骤会失败，这是预期行为。
 

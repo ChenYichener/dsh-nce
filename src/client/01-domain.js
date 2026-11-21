@@ -230,7 +230,10 @@ function DatasetDiagnosis(info) {
     return `${source}：${reason}`
   })
   if (bankError !== null) steps.push(`单词数据：${DatasetClip(bankError)}`)
-  steps.push('修法：先 `dsh plugin remove dsh-nce` 再 `dsh plugin add dsh-nce`，确认依赖 dsh-nce-data 一起装上了。')
+  // `<profile>` is not decoration: `dsh plugin` refuses to run without --profile
+  // (it forwards to pnpm inside one profile dir), so a fix line that omits the
+  // flag hands the user a command that exits before doing anything.
+  steps.push('修法：先 `dsh plugin --profile <你的 profile> remove dsh-nce`，再 `dsh plugin --profile <你的 profile> add dsh-nce`，确认依赖 dsh-nce-data 一起装上了。')
   steps.push('还是打不开，把上面几行贴到 GitHub issue（搜 dsh-nce）就能定位。')
 
   return {

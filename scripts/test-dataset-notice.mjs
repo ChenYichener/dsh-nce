@@ -104,9 +104,13 @@ ok('every skipped level is named in the learner\'s words',
 ok('the wordbank failure is reported too',
   dead.steps.some((step) => step.startsWith('单词数据：') && step.includes('wordbank.json')), text(dead.steps))
 ok('the notice ends with a fix and a report path',
-  dead.steps.some((step) => step.includes('dsh plugin remove dsh-nce'))
+  dead.steps.some((step) => step.includes('dsh plugin --profile'))
   && dead.steps.some((step) => step.includes('dsh-nce-data'))
   && dead.steps.some((step) => step.includes('GitHub issue')),
+  text(dead.steps))
+// A fix line is only a fix if it can be pasted: `dsh plugin` requires --profile.
+ok('the fix names the --profile flag dsh plugin refuses to run without',
+  dead.steps.filter((step) => step.includes('dsh plugin')).every((step) => step.includes('--profile')),
   text(dead.steps))
 ok('the fix comes last so the reason is read first',
   dead.steps.at(-2).includes('修法') && dead.steps.at(-1).includes('GitHub issue'),

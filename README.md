@@ -255,7 +255,7 @@ npm test                   # full suite, rebuilds client.js first
 | `npm run test:host-domain`, `test:lesson-page` | SRS, progress and unlock rules, one-page lesson layout |
 | `npm run test:mistakes`, `npm run smoke:api` | mistake notebook store/page; every `/dsh-nce/api` op with an isolated `HOME` |
 
-`npm test` runs all of the above (12 steps) and boots the host API against a temporary
+`npm test` runs all of the above and then boots the host API against a temporary
 `HOME`, so your real learning data is never touched. Build the dataset first
 (`npm run build:data`) — data-dependent steps fail without it, which is expected for a
 fresh clone.
