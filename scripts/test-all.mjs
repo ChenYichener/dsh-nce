@@ -16,8 +16,9 @@
  *      instead of silently pinning the runtime (`test-config`)
  *  13. an unreadable dataset is reported, not thrown (`test-info-resilience`)
  *  14. that report is turned into learner-facing text (`test-dataset-notice`)
- *  15. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
- *  16. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
+ *  15. the diagnosis is rendered into nodes, not just computed (`test-dataset-errorbox`)
+ *  16. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
+ *  17. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
  *
  * Usage: node scripts/test-all.mjs
  *
@@ -53,6 +54,7 @@ const steps = [
   { name: 'dataset resolution', args: ['scripts/test-config.mjs'] },
   { name: 'info resilience', args: ['scripts/test-info-resilience.mjs'] },
   { name: 'dataset notice', args: ['scripts/test-dataset-notice.mjs'] },
+  { name: 'dataset error box render', args: ['scripts/test-dataset-errorbox.mjs'] },
   { name: 'host API', args: ['scripts/smoke-api.mjs'], isolatedHome: true },
   { name: 'storefront screenshots', args: ['scripts/check-screenshots.mjs'] },
 ]

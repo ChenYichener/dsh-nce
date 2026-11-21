@@ -86,6 +86,7 @@
     "test:config": "node scripts/test-config.mjs",
     "smoke:api": "node scripts/smoke-api.mjs",
     "test:lesson-page": "node scripts/test-lesson-page.mjs",
+    "test:dataset-errorbox": "node scripts/test-dataset-errorbox.mjs",
     "test:mistakes": "node scripts/test-mistakes.mjs",
     "test:explain": "node scripts/test-explain.mjs"
   }
