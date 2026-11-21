@@ -179,23 +179,39 @@ export function createProgressRepository(config) {
   /** Serializes atomic write-behind of the latest JSON snapshot. */
   let progressWriteQueue = Promise.resolve()
 
-  /** First open on a fresh profile: import the legacy JSON progress once. */
+  /**
+   * First open on a fresh profile: import the legacy JSON progress once.
+   *
+   * Three outcomes, and the third used to be silent:
+   *   - no file        → nothing to import, nothing to rename
+   *   - usable JSON    → imported, file renamed `progress.json.migrated-<ts>`
+   *   - unparsable file → empty progress, file renamed `progress.json.corrupt-<ts>`
+   *
+   * The corrupt case used to only write an empty snapshot and leave the file in
+   * place, so the documented `-corrupt` backup appeared only on the `load()`
+   * fallback path (unusable database). Renaming it here matters because the
+   * panel starts empty either way: without the timestamped copy the user cannot
+   * tell which file held their data when they go looking for it.
+   * `ENOENT` is the one error that is not corruption.
+   */
   async function migrateLegacyJson(database) {
     const existing = database.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()
     if (existing !== undefined) return
+    let migration = 'absent'
     let migrated = null
     try {
       migrated = normalizeProgress(await readJsonFile(progressFile))
-    } catch {
+      migration = 'migrated'
+    } catch (error) {
       migrated = null
+      migration = error?.code === 'ENOENT' ? 'absent' : 'corrupt'
     }
     writeProgressDb(database, migrated ?? emptyProgress())
-    if (migrated !== null) {
-      try {
-        await fs.rename(progressFile, `${progressFile}.migrated-${Date.now()}`)
-      } catch {
-        // Keeping the JSON file is harmless.
-      }
+    if (migration === 'absent') return
+    try {
+      await fs.rename(progressFile, `${progressFile}.${migration}-${Date.now()}`)
+    } catch {
+      // Keeping the JSON file is harmless.
     }
   }
 
