@@ -114,6 +114,11 @@ function HomePage() {
   const backupNotice = LegacyBackupNotice(infoState.data)
   const noticeKey = `legacy-backup:${backupNotice?.backupFile ?? 'unknown'}`
   const [noticeDismissed, setNoticeDismissed] = useState(false)
+  // Same success path, different fact: the panel works, but the progress on disk
+  // belongs to a runtime this one cannot read (Node 20 next to a `nce.sqlite`).
+  const storageNotice = StorageMismatchNotice(infoState.data)
+  const storageNoticeKey = storageNotice?.noticeKey ?? 'store-mismatch:unknown'
+  const [storageNoticeDismissed, setStorageNoticeDismissed] = useState(false)
   const index = indexState.data?.index ?? null
   const [query, setQuery] = useState('')
   const [showDetail, setShowDetail] = useState(false)
@@ -186,6 +191,19 @@ function HomePage() {
           onDismiss: () => {
             setNoticeDismissed(true)
             writeUiFlag(noticeKey, true)
+          },
+        }))
+      : null,
+    storageNotice !== null && storageNoticeDismissed === false && readUiFlag(storageNoticeKey) === false
+      ? h('div', { className: 'nce-home-notice' },
+        h(ErrorBox, {
+          title: storageNotice.title,
+          text: storageNotice.text,
+          detail: storageNotice.detail ?? '',
+          steps: storageNotice.steps,
+          onDismiss: () => {
+            setStorageNoticeDismissed(true)
+            writeUiFlag(storageNoticeKey, true)
           },
         }))
       : null,

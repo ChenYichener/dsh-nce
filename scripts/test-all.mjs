@@ -19,8 +19,10 @@
  *  15. the diagnosis is rendered into nodes, not just computed (`test-dataset-errorbox`)
  *  16. legacy `progress.json` is migrated, corrupt, or absent — one rename each
  *      (`test-progress-migration`)
- *  17. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
- *  18. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
+ *  17. a store written by *another* runtime is named, not silently empty
+ *      (`test-storage-mismatch`)
+ *  18. host HTTP API through the real plugin entry with isolated HOME (`smoke-api`)
+ *  19. storefront screenshots are declared, present, and git-tracked (`check-screenshots`)
  *
  * Usage: node scripts/test-all.mjs
  *
@@ -58,6 +60,7 @@ const steps = [
   { name: 'dataset notice', args: ['scripts/test-dataset-notice.mjs'] },
   { name: 'dataset error box render', args: ['scripts/test-dataset-errorbox.mjs'] },
   { name: 'legacy progress migration', args: ['scripts/test-progress-migration.mjs'] },
+  { name: 'storage mismatch', args: ['scripts/test-storage-mismatch.mjs'] },
   { name: 'host API', args: ['scripts/smoke-api.mjs'], isolatedHome: true },
   { name: 'storefront screenshots', args: ['scripts/check-screenshots.mjs'] },
 ]

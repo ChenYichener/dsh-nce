@@ -398,6 +398,64 @@ function LegacyBackupNotice(info) {
   }
 }
 
+/**
+ * What to say when the progress store on disk belongs to a *different* runtime.
+ *
+ * The store is picked by capability, not by the learner: `node:sqlite` ships
+ * from Node 22.5, so the same profile opened under Node 20 reads
+ * `progress.json` and silently ignores `nce.sqlite`, where the real progress is.
+ * The panel simply starts at zero — indistinguishable from "my progress is
+ * gone" — and studying then writes a second store, forking the two for good.
+ *
+ * Silence is the default: `unreadable` is `null` on a healthy install and on any
+ * host older than 0.1.2, and an older host must not be told to reinstall.
+ *
+ * @param {object|null} info `/api/info` payload
+ * @returns {{title: string, text: string, detail: string|null, steps: string[], noticeKey: string}|null}
+ */
+function StorageMismatchNotice(info) {
+  if (info === null || typeof info !== 'object') return null
+  const storage = info.storage !== null && typeof info.storage === 'object' ? info.storage : null
+  const other = storage?.unreadable
+  if (other === null || typeof other !== 'object') return null
+  const backend = other.backend === 'sqlite' || other.backend === 'json' ? other.backend : null
+  const file = typeof other.file === 'string' && other.file.trim() !== '' ? other.file.trim() : null
+  const bytes = Number(other.bytes)
+  if (backend === null || file === null || Number.isFinite(bytes) === false || bytes <= 0) return null
+  const size = bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`
+  const currentFile = typeof storage.file === 'string' && storage.file.trim() !== '' ? storage.file.trim() : null
+  const noticeKey = `store-mismatch:${backend}:${file}:${bytes}`
+
+  if (backend === 'sqlite') {
+    return {
+      title: '进度存在 SQLite 里，当前 Node 读不到',
+      text: `这次从空进度开始，但进度没有丢：之前用 Node 22.5 以上写下的那份在 ${FileLeaf(file)}（${size}）里。`,
+      detail: DatasetClip(file),
+      steps: [
+        currentFile === null
+          ? '先别在这个 Node 版本里继续写：一写就会另建一份进度文件，两套存储从此分叉。'
+          : `先别在这个 Node 版本里继续写：一写就会新建 ${FileLeaf(currentFile)}，两套存储从此分叉。`,
+        '换回 Node 22.5 或更新版本再打开面板（node -v 看一眼），这份进度会被照常读出来。',
+        '要立刻接着学：先把整个进度目录复制一份备份，见 docs/PERSISTENCE.md。',
+        '不确定怎么弄：把这条提示连同文件名贴到 GitHub issue（搜 dsh-nce）里。',
+      ],
+      noticeKey,
+    }
+  }
+
+  return {
+    title: '有一份 JSON 进度没有被读进来',
+    text: `当前用的是 SQLite 进度库；同一目录下还有一份 ${FileLeaf(file)}（${size}），由没有 SQLite 的 Node 写下，里面可能还有更新的进度。`,
+    detail: DatasetClip(file),
+    steps: [
+      '别删它：那份文件是唯一的副本，删了就真的没有了。',
+      '不会自动合并（自动合并会静默覆盖掉两边之一）：先备份整个进度目录，再按 docs/PERSISTENCE.md 的说明处理。',
+      '不确定怎么弄：把这条提示连同文件名贴到 GitHub issue（搜 dsh-nce）里。',
+    ],
+    noticeKey,
+  }
+}
+
   // ---------------------------------------------------------------------
   // 02-persistence.js
   // ---------------------------------------------------------------------
@@ -7309,6 +7367,11 @@ function HomePage() {
   const backupNotice = LegacyBackupNotice(infoState.data)
   const noticeKey = `legacy-backup:${backupNotice?.backupFile ?? 'unknown'}`
   const [noticeDismissed, setNoticeDismissed] = useState(false)
+  // Same success path, different fact: the panel works, but the progress on disk
+  // belongs to a runtime this one cannot read (Node 20 next to a `nce.sqlite`).
+  const storageNotice = StorageMismatchNotice(infoState.data)
+  const storageNoticeKey = storageNotice?.noticeKey ?? 'store-mismatch:unknown'
+  const [storageNoticeDismissed, setStorageNoticeDismissed] = useState(false)
   const index = indexState.data?.index ?? null
   const [query, setQuery] = useState('')
   const [showDetail, setShowDetail] = useState(false)
@@ -7381,6 +7444,19 @@ function HomePage() {
           onDismiss: () => {
             setNoticeDismissed(true)
             writeUiFlag(noticeKey, true)
+          },
+        }))
+      : null,
+    storageNotice !== null && storageNoticeDismissed === false && readUiFlag(storageNoticeKey) === false
+      ? h('div', { className: 'nce-home-notice' },
+        h(ErrorBox, {
+          title: storageNotice.title,
+          text: storageNotice.text,
+          detail: storageNotice.detail ?? '',
+          steps: storageNotice.steps,
+          onDismiss: () => {
+            setStorageNoticeDismissed(true)
+            writeUiFlag(storageNoticeKey, true)
           },
         }))
       : null,

@@ -9,7 +9,7 @@
  * @module host/infrastructure/progress-repository
  */
 
-import { promises as fs } from 'node:fs'
+import { promises as fs, statSync } from 'node:fs'
 import { safeJson, readJsonFile, writeAtomic } from './fs-utils.js'
 import { emptyProgress, normalizeProgress } from '../domain/progress.js'
 
@@ -168,6 +168,46 @@ function writeProgressDb(database, progress) {
  * @param {{ stateDir: string, progressFile: string, dbFile: string }} config runtime config from `host/config.js`
  * @returns {import('../ports.js').ProgressRepository} persistence adapter
  */
+/**
+ * Is there a *second* store on disk that this runtime is not reading?
+ *
+ * The store is chosen by availability, not by the user: `node:sqlite` exists
+ * from Node 22.5, so the same profile opened under Node 20 reads `progress.json`
+ * while the learner's real progress sits in `nce.sqlite` — and nothing says so.
+ * The panel just looks empty, which is indistinguishable from "my progress was
+ * deleted". Downgrading Node (nvm, a new Electron shell) is enough to get here,
+ * and continuing to study then writes a fresh `progress.json`, forking the two
+ * stores for good.
+ *
+ * Reporting the file is not the same as merging it: this only names what is
+ * there (backend, path, size) so the panel can say it out loud. `statSync`
+ * failures mean "cannot tell", which reads as "nothing to report".
+ *
+ * @param {{ mode: string, dbFile: string, progressFile: string, stat?: typeof statSync }} input
+ * @returns {{ backend: 'sqlite'|'json', file: string, bytes: number }|null}
+ */
+export function describeOtherStore(input) {
+  const mode = input?.mode
+  const stat = typeof input?.stat === 'function' ? input.stat : statSync
+  const candidate = mode === 'json'
+    ? { backend: 'sqlite', file: input?.dbFile }
+    : mode === 'sqlite'
+      ? { backend: 'json', file: input?.progressFile }
+      : null
+  if (candidate === null || typeof candidate.file !== 'string' || candidate.file === '') return null
+  let size = 0
+  try {
+    const info = stat(candidate.file)
+    if (info?.isFile?.() === false) return null
+    size = Number(info?.size) || 0
+  } catch {
+    return null
+  }
+  // An empty file holds no progress: a fresh `nce.sqlite` shell is not news.
+  if (size <= 0) return null
+  return { backend: candidate.backend, file: candidate.file, bytes: size }
+}
+
 export function createProgressRepository(config) {
   const stateDir = config.stateDir
   const progressFile = config.progressFile
@@ -333,6 +373,11 @@ export function createProgressRepository(config) {
       dbFile,
       /** `{ outcome: 'none'|'migrated'|'corrupt'|'absent', backupFile: string|null }` */
       legacyMigration: { outcome: legacyMigration.outcome, backupFile: legacyMigration.backupFile },
+      /**
+       * A store written by *another* runtime that this one cannot read.
+       * `null` when the other file is absent or empty — silence is the default.
+       */
+      unreadable: describeOtherStore({ mode: storageMode, dbFile, progressFile }),
     }
   }
 

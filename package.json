@@ -88,6 +88,7 @@
     "test:lesson-page": "node scripts/test-lesson-page.mjs",
     "test:dataset-errorbox": "node scripts/test-dataset-errorbox.mjs",
     "test:progress-migration": "node scripts/test-progress-migration.mjs",
+    "test:storage-mismatch": "node scripts/test-storage-mismatch.mjs",
     "test:mistakes": "node scripts/test-mistakes.mjs",
     "test:explain": "node scripts/test-explain.mjs"
   }
