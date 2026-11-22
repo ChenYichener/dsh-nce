@@ -134,6 +134,8 @@ addCss(`
   }
   .nce-errorbox-steps { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
   .nce-errorbox-steps > li { margin: 2px 0; word-break: break-word; }
+  /* A notice sits above the course split and must not touch its borders. */
+  .nce-home-notice { margin: 0 0 10px; }
 
   .nce-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.18)); }
   .nce-tabs-item {

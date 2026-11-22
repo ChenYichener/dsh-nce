@@ -46,9 +46,12 @@ function usePhonetics() {
 }
 
 /**
- * `/api/info`: which dataset level won, and why the skipped ones lost.
- * Only mounted by views that already failed to load, so a healthy install pays
- * no extra request — and `useRemote` caches it per page load regardless.
+ * `/api/info`: which dataset level won, why the skipped ones lost, and what the
+ * one-time legacy import did to an unreadable `progress.json`.
+ *
+ * Mounted by the home page (the legacy-backup notice only exists on a successful
+ * load) and by the failure views, so a healthy install now pays one cached
+ * request per page load — the price of telling a user their old file was kept.
  */
 function useInfo() {
   return useRemote('info')

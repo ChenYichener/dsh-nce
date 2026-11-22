@@ -107,6 +107,13 @@ function CourseWelcome() {
 function HomePage() {
   const { nav, progress, openLesson, updateLesson } = useNce()
   const indexState = useIndex()
+  // The legacy-backup notice lives on the *success* path: the panel works, it is
+  // just missing the old progress. Dismissal is remembered per backup file, so a
+  // second broken file is not hidden by the first dismissal.
+  const infoState = useInfo()
+  const backupNotice = LegacyBackupNotice(infoState.data)
+  const noticeKey = `legacy-backup:${backupNotice?.backupFile ?? 'unknown'}`
+  const [noticeDismissed, setNoticeDismissed] = useState(false)
   const index = indexState.data?.index ?? null
   const [query, setQuery] = useState('')
   const [showDetail, setShowDetail] = useState(false)
@@ -169,6 +176,19 @@ function HomePage() {
   }
 
   return h('div', { className: 'nce-course' },
+    backupNotice !== null && noticeDismissed === false && readUiFlag(noticeKey) === false
+      ? h('div', { className: 'nce-home-notice' },
+        h(ErrorBox, {
+          title: backupNotice.title,
+          text: backupNotice.text,
+          detail: backupNotice.detail ?? '',
+          steps: backupNotice.steps,
+          onDismiss: () => {
+            setNoticeDismissed(true)
+            writeUiFlag(noticeKey, true)
+          },
+        }))
+      : null,
     h('div', { className: cx('nce-split', showDetail && 'is-detail') },
       h('aside', { className: 'nce-split-list' },
         h('div', { className: 'nce-split-head' },

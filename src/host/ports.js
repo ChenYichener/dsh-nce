@@ -21,7 +21,7 @@
  * @property {() => Promise<boolean>} reset     Clear every persisted row; resolves false when only the JSON fallback is active.
  * @property {(wordKey: string, grade: string, dueBefore: string|null, dueAfter: string) => void} recordReview Append one review-log row (best effort).
  * @property {string} storageMode               'sqlite' or 'json'.
- * @property {() => { mode: string, file: string, legacyFile: string, dbFile: string }} storageInfo Where the data currently lives.
+ * @property {() => { mode: string, file: string, legacyFile: string, dbFile: string, legacyMigration: { outcome: 'none'|'migrated'|'corrupt'|'absent', backupFile: string|null } }} storageInfo Where the data currently lives, and what the one-time legacy import did.
  */
 
 /**

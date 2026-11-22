@@ -17,6 +17,9 @@
  *   - junk-but-valid JSON → renamed `-migrated` (unparseable is the only
  *                     corruption; an empty shell is not)
  *   - a second open of an already-migrated dir renames nothing twice
+ *   - `storageInfo().legacyMigration` reports the outcome and the backup path the
+ *     panel shows the learner (a rename nobody is told about is a secret kept on
+ *     the user's own disk)
  *
  * Skipped (exit 0 with a WARN) when `node:sqlite` is missing, because the
  * migration only runs on the SQLite path; the JSON fallback never migrates.
@@ -91,6 +94,15 @@ function renamedFiles(names, kind) {
   assert.equal(renamedFiles(names, 'corrupt').length, 0, `a healthy file must not be called corrupt: ${names.join(',')}`)
   assert.equal(names.includes('progress.json'), false, 'the migrated source should be renamed away')
   pass('usable legacy JSON becomes progress.json.migrated-<ts>, never -corrupt')
+
+  const storage = repository.storageInfo()
+  assert.equal(storage.legacyMigration.outcome, 'migrated', 'a usable file is reported as migrated')
+  assert.equal(
+    storage.legacyMigration.backupFile,
+    path.join(state.dir, renamedFiles(names, 'migrated')[0]),
+    'the report must name the file that is actually on disk',
+  )
+  pass('storageInfo() reports the successful migration and its backup path')
   await fs.rm(state.dir, { recursive: true, force: true })
 }
 
@@ -117,6 +129,20 @@ function renamedFiles(names, kind) {
   assert.equal(kept, broken, 'the corrupt bytes must survive verbatim so the user can recover them')
   pass('corrupt legacy JSON becomes progress.json.corrupt-<ts> with its bytes intact')
 
+  const storage = repository.storageInfo()
+  assert.equal(storage.legacyMigration.outcome, 'corrupt', 'the panel must be able to say the old file was unreadable')
+  assert.equal(
+    storage.legacyMigration.backupFile,
+    path.join(state.dir, corrupt[0]),
+    'the notice must name the backup file, not just claim one exists',
+  )
+  assert.equal(
+    await fs.readFile(storage.legacyMigration.backupFile, 'utf8'),
+    broken,
+    'the reported path must be readable and hold the original bytes',
+  )
+  pass('storageInfo() names the corrupt backup, and that path really holds the old bytes')
+
   // The panel keeps working: a grade written after the corrupt start must persist.
   await repository.save({ ...progress, streak: { lastDay: '2026-11-04', days: 1, totalDays: 1 } })
   const reopened = repositoryFor(state)
@@ -140,6 +166,11 @@ function renamedFiles(names, kind) {
   assert.equal(renamedFiles(names, 'migrated').length, 0, `no legacy file, no -migrated copy: ${names.join(',')}`)
   assert.equal(renamedFiles(names, 'corrupt').length, 0, `a missing file is not a corrupt file: ${names.join(',')}`)
   pass('a missing legacy file renames nothing (ENOENT is not corruption)')
+
+  const storage = repository.storageInfo()
+  assert.equal(storage.legacyMigration.outcome, 'none', 'a fresh profile must not raise a "your file was corrupt" notice')
+  assert.equal(storage.legacyMigration.backupFile, null, 'no file, no backup path')
+  pass('a fresh profile reports no migration (so no notice is shown)')
   await fs.rm(state.dir, { recursive: true, force: true })
 }
 
@@ -155,6 +186,13 @@ function renamedFiles(names, kind) {
   assert.equal(renamedFiles(names, 'migrated').length, 1, `shapeless JSON should be migrated aside: ${names.join(',')}`)
   assert.equal(renamedFiles(names, 'corrupt').length, 0, `only unparsable files are corrupt: ${names.join(',')}`)
   pass('parseable-but-shapeless JSON counts as migrated, not corrupt')
+
+  assert.equal(
+    repository.storageInfo().legacyMigration.outcome,
+    'migrated',
+    'shapeless JSON migrated successfully, so the user must not be told it was corrupt',
+  )
+  pass('only unparsable JSON produces the corrupt notice')
   await fs.rm(state.dir, { recursive: true, force: true })
 }
 

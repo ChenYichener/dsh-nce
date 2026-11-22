@@ -178,6 +178,16 @@ export function createProgressRepository(config) {
   let storageMode = 'json'
   /** Serializes atomic write-behind of the latest JSON snapshot. */
   let progressWriteQueue = Promise.resolve()
+  /**
+   * What the one-time legacy import did, so the panel can say it out loud.
+   *
+   * `none` until the import runs (every profile opened after 0.1.x has a
+   * `schema_version` row, so it never runs again). Renaming a corrupt file is
+   * only half the job: the panel still starts empty, and the user has to be told
+   * that a timestamped copy exists — otherwise the backup is a secret kept on
+   * their own disk.
+   */
+  let legacyMigration = { outcome: 'none', backupFile: null }
 
   /**
    * First open on a fresh profile: import the legacy JSON progress once.
@@ -208,10 +218,14 @@ export function createProgressRepository(config) {
     }
     writeProgressDb(database, migrated ?? emptyProgress())
     if (migration === 'absent') return
+    const backupFile = `${progressFile}.${migration}-${Date.now()}`
     try {
-      await fs.rename(progressFile, `${progressFile}.${migration}-${Date.now()}`)
+      await fs.rename(progressFile, backupFile)
+      legacyMigration = { outcome: migration, backupFile }
     } catch {
-      // Keeping the JSON file is harmless.
+      // Keeping the JSON file is harmless, but do not claim a copy that is not
+      // there: the notice then says the file is unreadable without naming one.
+      legacyMigration = { outcome: migration, backupFile: null }
     }
   }
 
@@ -260,10 +274,12 @@ export function createProgressRepository(config) {
     } catch (error) {
       if (error?.code !== 'ENOENT') {
         // A corrupt file must not brick the panel; keep a backup and start fresh.
+        const backupFile = `${progressFile}.corrupt-${Date.now()}`
         try {
-          await fs.rename(progressFile, `${progressFile}.corrupt-${Date.now()}`)
+          await fs.rename(progressFile, backupFile)
+          legacyMigration = { outcome: 'corrupt', backupFile }
         } catch {
-          // Best effort.
+          legacyMigration = { outcome: 'corrupt', backupFile: null }
         }
       }
       return emptyProgress()
@@ -315,6 +331,8 @@ export function createProgressRepository(config) {
       file: storageMode === 'sqlite' ? dbFile : progressFile,
       legacyFile: progressFile,
       dbFile,
+      /** `{ outcome: 'none'|'migrated'|'corrupt'|'absent', backupFile: string|null }` */
+      legacyMigration: { outcome: legacyMigration.outcome, backupFile: legacyMigration.backupFile },
     }
   }
 

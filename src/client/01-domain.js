@@ -245,3 +245,64 @@ function DatasetDiagnosis(info) {
     steps,
   }
 }
+
+/**
+ * Last path segment, for both `/` and `\` (the host path may be a Windows one).
+ * @param {unknown} filePath
+ */
+function FileLeaf(filePath) {
+  const text = String(filePath ?? '').trim()
+  const cut = Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'))
+  return cut === -1 ? text : text.slice(cut + 1)
+}
+
+/**
+ * What to say when the one-time legacy import found a `progress.json` it could
+ * not parse and renamed it aside.
+ *
+ * The rename is invisible by design: the panel just starts empty, the API still
+ * answers 200, and the only trace is a timestamped file on disk. A learner who
+ * opens the panel one day and finds their lessons gone has no way to learn that
+ * their data is still there — this notice is that way.
+ *
+ * Returns `null` for every other outcome, including a healthy install, a
+ * successful migration, and an older host with no `storage` block at all: nobody
+ * is told about a backup that does not exist.
+ *
+ * @param {unknown} info `/api/info` payload
+ * @returns {null | { title: string, text: string, detail: string | null, steps: string[], backupFile: string | null }}
+ */
+function LegacyBackupNotice(info) {
+  if (info === null || typeof info !== 'object') return null
+  const storage = info.storage !== null && typeof info.storage === 'object' ? info.storage : null
+  if (storage === null) return null
+  const migration = storage.legacyMigration !== null && typeof storage.legacyMigration === 'object'
+    ? storage.legacyMigration
+    : null
+  if (migration === null || migration.outcome !== 'corrupt') return null
+  const backupFile = typeof migration.backupFile === 'string' && migration.backupFile.trim() !== ''
+    ? migration.backupFile.trim()
+    : null
+  const legacyFile = typeof storage.legacyFile === 'string' && storage.legacyFile.trim() !== ''
+    ? storage.legacyFile.trim()
+    : null
+  const steps = []
+  if (backupFile !== null) {
+    steps.push(`旧文件没有被覆盖：字节原样保留，只是改名为 ${FileLeaf(backupFile)}。`)
+    steps.push(`它就在进度文件旁边（同一个目录），完整路径见上面那行。`)
+    steps.push('要找回里面的进度：按 docs/PERSISTENCE.md 的「备份 / 恢复 / 重置」操作。')
+  } else {
+    steps.push(`没能另存一份（可能没有写权限），原文件没有被删除：${DatasetClip(legacyFile ?? '进度文件同目录')}。`)
+  }
+  steps.push('不确定怎么弄：把这条提示连同文件名贴到 GitHub issue（搜 dsh-nce）里。')
+
+  return {
+    title: '旧进度文件读不出来，已另存一份',
+    text: backupFile === null
+      ? '这次从空进度开始。旧进度文件读不出来，也没能另存一份。'
+      : `这次从空进度开始。旧进度文件读不出来，已原样另存为 ${FileLeaf(backupFile)}，数据没有丢。`,
+    detail: backupFile === null ? null : DatasetClip(backupFile),
+    steps,
+    backupFile,
+  }
+}

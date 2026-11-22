@@ -337,6 +337,67 @@ function DatasetDiagnosis(info) {
   }
 }
 
+/**
+ * Last path segment, for both `/` and `\` (the host path may be a Windows one).
+ * @param {unknown} filePath
+ */
+function FileLeaf(filePath) {
+  const text = String(filePath ?? '').trim()
+  const cut = Math.max(text.lastIndexOf('/'), text.lastIndexOf('\\'))
+  return cut === -1 ? text : text.slice(cut + 1)
+}
+
+/**
+ * What to say when the one-time legacy import found a `progress.json` it could
+ * not parse and renamed it aside.
+ *
+ * The rename is invisible by design: the panel just starts empty, the API still
+ * answers 200, and the only trace is a timestamped file on disk. A learner who
+ * opens the panel one day and finds their lessons gone has no way to learn that
+ * their data is still there — this notice is that way.
+ *
+ * Returns `null` for every other outcome, including a healthy install, a
+ * successful migration, and an older host with no `storage` block at all: nobody
+ * is told about a backup that does not exist.
+ *
+ * @param {unknown} info `/api/info` payload
+ * @returns {null | { title: string, text: string, detail: string | null, steps: string[], backupFile: string | null }}
+ */
+function LegacyBackupNotice(info) {
+  if (info === null || typeof info !== 'object') return null
+  const storage = info.storage !== null && typeof info.storage === 'object' ? info.storage : null
+  if (storage === null) return null
+  const migration = storage.legacyMigration !== null && typeof storage.legacyMigration === 'object'
+    ? storage.legacyMigration
+    : null
+  if (migration === null || migration.outcome !== 'corrupt') return null
+  const backupFile = typeof migration.backupFile === 'string' && migration.backupFile.trim() !== ''
+    ? migration.backupFile.trim()
+    : null
+  const legacyFile = typeof storage.legacyFile === 'string' && storage.legacyFile.trim() !== ''
+    ? storage.legacyFile.trim()
+    : null
+  const steps = []
+  if (backupFile !== null) {
+    steps.push(`旧文件没有被覆盖：字节原样保留，只是改名为 ${FileLeaf(backupFile)}。`)
+    steps.push(`它就在进度文件旁边（同一个目录），完整路径见上面那行。`)
+    steps.push('要找回里面的进度：按 docs/PERSISTENCE.md 的「备份 / 恢复 / 重置」操作。')
+  } else {
+    steps.push(`没能另存一份（可能没有写权限），原文件没有被删除：${DatasetClip(legacyFile ?? '进度文件同目录')}。`)
+  }
+  steps.push('不确定怎么弄：把这条提示连同文件名贴到 GitHub issue（搜 dsh-nce）里。')
+
+  return {
+    title: '旧进度文件读不出来，已另存一份',
+    text: backupFile === null
+      ? '这次从空进度开始。旧进度文件读不出来，也没能另存一份。'
+      : `这次从空进度开始。旧进度文件读不出来，已原样另存为 ${FileLeaf(backupFile)}，数据没有丢。`,
+    detail: backupFile === null ? null : DatasetClip(backupFile),
+    steps,
+    backupFile,
+  }
+}
+
   // ---------------------------------------------------------------------
   // 02-persistence.js
   // ---------------------------------------------------------------------
@@ -872,9 +933,12 @@ function usePhonetics() {
 }
 
 /**
- * `/api/info`: which dataset level won, and why the skipped ones lost.
- * Only mounted by views that already failed to load, so a healthy install pays
- * no extra request — and `useRemote` caches it per page load regardless.
+ * `/api/info`: which dataset level won, why the skipped ones lost, and what the
+ * one-time legacy import did to an unreadable `progress.json`.
+ *
+ * Mounted by the home page (the legacy-backup notice only exists on a successful
+ * load) and by the failure views, so a healthy install now pays one cached
+ * request per page load — the price of telling a user their old file was kept.
  */
 function useInfo() {
   return useRemote('info')
@@ -1249,7 +1313,10 @@ function ErrorBox(props) {
       steps.length > 0
         ? h('ul', { className: 'nce-errorbox-steps' }, steps.map((step, index) => h('li', { key: index }, step)))
         : null),
-    props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null)
+    props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null,
+    // Dismissable notices (the legacy-backup one) reuse this box instead of
+    // growing a second banner component with its own text layer.
+    props.onDismiss !== undefined ? h(Btn, { size: 'sm', kind: 'quiet', onClick: props.onDismiss }, '知道了') : null)
 }
 
 /**
@@ -1524,6 +1591,8 @@ addCss(`
   }
   .nce-errorbox-steps { margin: 6px 0 0; padding-left: 16px; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
   .nce-errorbox-steps > li { margin: 2px 0; word-break: break-word; }
+  /* A notice sits above the course split and must not touch its borders. */
+  .nce-home-notice { margin: 0 0 10px; }
 
   .nce-tabs { display: flex; align-items: center; gap: 2px; border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.18)); }
   .nce-tabs-item {
@@ -7233,6 +7302,13 @@ function CourseWelcome() {
 function HomePage() {
   const { nav, progress, openLesson, updateLesson } = useNce()
   const indexState = useIndex()
+  // The legacy-backup notice lives on the *success* path: the panel works, it is
+  // just missing the old progress. Dismissal is remembered per backup file, so a
+  // second broken file is not hidden by the first dismissal.
+  const infoState = useInfo()
+  const backupNotice = LegacyBackupNotice(infoState.data)
+  const noticeKey = `legacy-backup:${backupNotice?.backupFile ?? 'unknown'}`
+  const [noticeDismissed, setNoticeDismissed] = useState(false)
   const index = indexState.data?.index ?? null
   const [query, setQuery] = useState('')
   const [showDetail, setShowDetail] = useState(false)
@@ -7295,6 +7371,19 @@ function HomePage() {
   }
 
   return h('div', { className: 'nce-course' },
+    backupNotice !== null && noticeDismissed === false && readUiFlag(noticeKey) === false
+      ? h('div', { className: 'nce-home-notice' },
+        h(ErrorBox, {
+          title: backupNotice.title,
+          text: backupNotice.text,
+          detail: backupNotice.detail ?? '',
+          steps: backupNotice.steps,
+          onDismiss: () => {
+            setNoticeDismissed(true)
+            writeUiFlag(noticeKey, true)
+          },
+        }))
+      : null,
     h('div', { className: cx('nce-split', showDetail && 'is-detail') },
       h('aside', { className: 'nce-split-list' },
         h('div', { className: 'nce-split-head' },

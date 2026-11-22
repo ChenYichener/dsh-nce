@@ -204,7 +204,10 @@ function ErrorBox(props) {
       steps.length > 0
         ? h('ul', { className: 'nce-errorbox-steps' }, steps.map((step, index) => h('li', { key: index }, step)))
         : null),
-    props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null)
+    props.onRetry !== undefined ? h(Btn, { size: 'sm', onClick: props.onRetry }, '重试') : null,
+    // Dismissable notices (the legacy-backup one) reuse this box instead of
+    // growing a second banner component with its own text layer.
+    props.onDismiss !== undefined ? h(Btn, { size: 'sm', kind: 'quiet', onClick: props.onDismiss }, '知道了') : null)
 }
 
 /**

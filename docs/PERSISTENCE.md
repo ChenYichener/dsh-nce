@@ -8,7 +8,7 @@ NCE 的学习数据存在本机 **SQLite** 里（`node:sqlite` 内置模块，�
 | 内容 | 路径 |
 | --- | --- |
 | 学习数据（主存储） | `~/.dsh/dsh-nce/nce.sqlite`（+ `-wal` / `-shm`） |
-| 旧版 JSON（仅迁移用） | `~/.dsh/dsh-nce/progress.json`，首次成功后改名为 `progress.json.migrated-<时间戳>` |
+| 旧版 JSON（仅迁移用） | `~/.dsh/dsh-nce/progress.json`，首次成功后改名为 `progress.json.migrated-<时间戳>`；读不出来时改名为 `progress.json.corrupt-<时间戳>` 并在面板顶部提示 |
 | 朗读缓存 | 与翻译插件共用 `~/.dsh/dsh-translate/tts-cache/`；离线兜底 `~/.dsh/dsh-nce/tts-cache/` |
 | UI 偏好 | 浏览器 `localStorage` → `dsh-nce/prefs/v1`（音色/速度/自动朗读/每日新词上限） |
 | 练习卷草稿 | 浏览器 `localStorage` → `dsh-nce/paper/v1/lesson-<课号>`（每课一份；不进 SQLite、不随数据库备份） |
@@ -64,7 +64,8 @@ translation_cards (key TEXT PK, record_id, direction, source, translation, notes
   → 在内存对象上修改 → `progressLock` 串行化 → 一个事务内刷新 lessons/words/videos/daily_history/streak。
   `review/grade` 额外向 `reviews` 追加一行。
 - **读操作**：直接读内存中的 `progressState`；重启后从数据库恢复。
-- **损坏容错**：数据库打不开/读失败时回退 JSON；旧 JSON 损坏时会改名为 `progress.json.corrupt-<时间戳>` 再空状态启动。
+- **损坏容错**：数据库打不开/读失败时回退 JSON；旧 JSON 读不出来（不存在不算）时会改名为 `progress.json.corrupt-<时间戳>` 再空状态启动。
+- **损坏会告诉用户**：改名不再只是磁盘上的事——`storageInfo()` 里的 `legacyMigration`（`outcome` + `backupFile`）经 `/api/info` 到达面板，首页顶部给一条可关闭的提示，写明「旧进度文件读不出来、已原样另存为 `progress.json.corrupt-<时间戳>`」。关掉后不再重复（按备份文件名记在 `dsh-nce/ui/v1/legacy-backup:<文件名>`），换一份新的坏文件仍会提示。
 
 ## 4. 备份 / 恢复 / 重置
 

@@ -42,8 +42,8 @@ const domainCode = await fs.readFile(domainPath, 'utf8')
 // scripts/test-client-load.mjs evaluates the bundle: in a throwaway `node:vm`
 // context, never via string-to-code constructors.
 const sandbox = {}
-vm.runInNewContext(`${domainCode}\nthis.DatasetDiagnosis = DatasetDiagnosis\nthis.DatasetClip = DatasetClip`, sandbox)
-const { DatasetDiagnosis, DatasetClip } = sandbox
+vm.runInNewContext(`${domainCode}\nthis.DatasetDiagnosis = DatasetDiagnosis\nthis.DatasetClip = DatasetClip\nthis.LegacyBackupNotice = LegacyBackupNotice`, sandbox)
+const { DatasetDiagnosis, DatasetClip, LegacyBackupNotice } = sandbox
 
 const text = (value) => JSON.stringify(value)
 
@@ -148,5 +148,76 @@ ok('a long path is clipped for display', clipped.length <= 141, `${clipped.lengt
 ok('the clip is marked', clipped.endsWith('…'))
 equal('a short message is untouched', DatasetClip('  EACCES:   denied '), 'EACCES: denied')
 equal('DatasetClip tolerates a non-string', DatasetClip(undefined), '')
+
+// ---------------------------------------------------------------------------
+// 5. The legacy-backup notice (an unreadable progress.json that was kept)
+//
+// The rename is invisible: the panel just starts empty. Unless this notice is
+// shown, the user's only clue is a strange filename they never look for.
+// ---------------------------------------------------------------------------
+
+const corruptInfo = {
+  ok: true,
+  dataset: { source: 'bundled', dir: '/pkg/data', lessons: 144, skipped: [] },
+  dataErrors: { index: null, wordbank: null },
+  storage: {
+    mode: 'sqlite',
+    file: '/home/u/.dsh/dsh-nce/nce.sqlite',
+    legacyFile: '/home/u/.dsh/dsh-nce/progress.json',
+    dbFile: '/home/u/.dsh/dsh-nce/nce.sqlite',
+    legacyMigration: { outcome: 'corrupt', backupFile: '/home/u/.dsh/dsh-nce/progress.json.corrupt-1795294443102' },
+  },
+}
+
+const notice = LegacyBackupNotice(corruptInfo)
+ok('a corrupt legacy file produces a notice', notice !== null)
+equal('the notice names the problem in the title', notice.title, '旧进度文件读不出来，已另存一份')
+ok('the notice names the backup file the user must look for',
+  notice.text.includes('progress.json.corrupt-1795294443102'), notice.text)
+ok('the notice says the data is not lost', notice.text.includes('数据没有丢'), notice.text)
+ok('the notice does not pretend the lessons are still there',
+  !notice.text.includes('已学') && notice.text.includes('从空进度开始'), notice.text)
+equal('the full path travels in the monospace detail line', notice.detail,
+  '/home/u/.dsh/dsh-nce/progress.json.corrupt-1795294443102')
+ok('the notice points at the restore instructions that exist',
+  notice.steps.some((step) => step.includes('docs/PERSISTENCE.md')), text(notice.steps))
+ok('the notice keeps the bytes claim accurate',
+  notice.steps.some((step) => step.includes('字节原样保留')), text(notice.steps))
+ok('the notice gives a way to ask for help',
+  notice.steps.some((step) => step.includes('issue')), text(notice.steps))
+equal('the notice carries the backup path for per-file dismissal',
+  notice.backupFile, '/home/u/.dsh/dsh-nce/progress.json.corrupt-1795294443102')
+
+// Every other outcome is silence: no invented backup, no scary banner.
+equal('a successful migration is not a crisis', LegacyBackupNotice({
+  storage: { legacyMigration: { outcome: 'migrated', backupFile: '/x/progress.json.migrated-1' } },
+}), null)
+equal('a fresh profile says nothing', LegacyBackupNotice({
+  storage: { legacyMigration: { outcome: 'none', backupFile: null } },
+}), null)
+equal('a healthy install says nothing', LegacyBackupNotice(healthy), null)
+equal('an older host without a storage block says nothing', LegacyBackupNotice({ ok: true, dataset: { source: 'none' } }), null)
+equal('a missing payload says nothing', LegacyBackupNotice(null), null)
+equal('a shapeless payload says nothing', LegacyBackupNotice({ storage: 42 }), null)
+equal('an unknown outcome says nothing', LegacyBackupNotice({
+  storage: { legacyMigration: { outcome: 'wat', backupFile: '/x/y' } },
+}), null)
+
+// Rename failed: still honest, but it must not name a file that is not there.
+const noBackup = LegacyBackupNotice({
+  storage: { legacyFile: '/home/u/.dsh/dsh-nce/progress.json', legacyMigration: { outcome: 'corrupt', backupFile: null } },
+})
+ok('a failed rename still warns the user', noBackup !== null)
+equal('a failed rename does not claim a timestamped copy exists', noBackup.detail, null)
+ok('a failed rename says so instead', noBackup.text.includes('没能另存一份'), noBackup.text)
+ok('a failed rename still says the original was not deleted',
+  noBackup.steps.some((step) => step.includes('原文件没有被删除')), text(noBackup.steps))
+
+// A Windows path must not leak the whole path into the title-ish text.
+const winNotice = LegacyBackupNotice({
+  storage: { legacyMigration: { outcome: 'corrupt', backupFile: 'C:\\Users\\u\\.dsh\\dsh-nce\\progress.json.corrupt-7' } },
+})
+ok('a Windows path is leafed out in the prose', winNotice.text.includes('progress.json.corrupt-7'), winNotice.text)
+ok('the Windows leaf does not keep the directories', !winNotice.text.includes('C:\\Users'), winNotice.text)
 
 console.log(`test-dataset-notice: ok — ${checks} checks passed`)

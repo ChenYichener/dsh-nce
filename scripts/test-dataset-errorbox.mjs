@@ -92,7 +92,7 @@ const exported = new Function('require', 'window', 'document', 'navigator', `${f
 function useInfo() {
   return { data: globalThis.__NCE_INFO_PAYLOAD__, loading: false, error: null }
 }
-return { ErrorBox, DatasetErrorBox, DatasetDiagnosis, DatasetClip }
+return { ErrorBox, DatasetErrorBox, DatasetDiagnosis, DatasetClip, LegacyBackupNotice }
 `)((name) => {
   if (name === 'react') return React
   throw new Error(`unexpected client module: ${name}`)
@@ -270,6 +270,88 @@ globalThis.__NCE_INFO_PAYLOAD__ = null
   equal('explicit steps render one <li> each',
     JSON.stringify(typed.nodes.filter((entry) => entry.type === 'li').map((entry) => entry.text)),
     JSON.stringify(['先做 A', '再做 B']))
+}
+
+// ---------------------------------------------------------------------------
+// 5. The legacy-backup notice: a dismissable ErrorBox, not a new banner type
+//
+// `LegacyBackupNotice()` produces the text (locked in test-dataset-notice.mjs);
+// this checks the half a learner sees — that ErrorBox really paints it, that the
+// dismiss button exists and is the caller's callback, and that ordinary error
+// boxes never grow a "知道了" button.
+// ---------------------------------------------------------------------------
+{
+  const corruptPayload = {
+    ok: true,
+    dataset: { source: 'bundled', lessons: 144, skipped: [] },
+    dataErrors: { index: null, wordbank: null },
+    storage: {
+      mode: 'sqlite',
+      legacyFile: '/home/u/.dsh/dsh-nce/progress.json',
+      dbFile: '/home/u/.dsh/dsh-nce/nce.sqlite',
+      legacyMigration: { outcome: 'corrupt', backupFile: '/home/u/.dsh/dsh-nce/progress.json.corrupt-1795294443102' },
+    },
+  }
+  const notice = exported.LegacyBackupNotice(corruptPayload)
+  ok('a corrupt legacy import still produces a notice payload', notice !== null)
+
+  let dismissed = 0
+  const rendered = render(exported.ErrorBox({
+    title: notice.title,
+    text: notice.text,
+    detail: notice.detail ?? '',
+    steps: notice.steps,
+    onDismiss: () => { dismissed += 1 },
+  }))
+  equal('the notice title is painted', rendered.blocksOf('nce-errorbox-title').join(''), notice.title)
+  equal('the notice prose is painted, not just passed', rendered.blocksOf('nce-errorbox-text').join(''), notice.text)
+  ok('the prose names the backup file',
+    rendered.blocksOf('nce-errorbox-text').join('').includes('progress.json.corrupt-1795294443102'))
+  equal('the full backup path is painted in the detail line',
+    rendered.blocksOf('nce-errorbox-detail').join(''), '/home/u/.dsh/dsh-nce/progress.json.corrupt-1795294443102')
+  equal('one <li> per step, verbatim',
+    JSON.stringify(rendered.nodes.filter((entry) => entry.type === 'li').map((entry) => entry.text)),
+    JSON.stringify(notice.steps))
+
+  const buttons = rendered.nodes.filter((entry) => entry.type === 'button')
+  equal('the notice carries exactly one button (dismiss)', buttons.length, 1)
+  equal('that button says how to make the notice go away', buttons[0]?.text, '知道了')
+  buttons[0]?.node.props?.onClick?.()
+  equal('its onClick is the caller callback', dismissed, 1)
+  ok('no retry button is invented for the notice', buttons.every((entry) => entry.text !== '重试'))
+  ok('nothing renders a bare undefined/null',
+    !/\bundefined\b|\bnull\b/.test(rendered.text), rendered.text)
+
+  // The failure boxes predate this prop: they must not sprout a dismiss button.
+  const plain = render(exported.ErrorBox({ error: 'boom', onRetry: () => {} }))
+  ok('a plain error box has no dismiss button',
+    plain.nodes.filter((entry) => entry.type === 'button').map((entry) => entry.text).join('|') === '重试')
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wiring guard: the home page must actually mount the notice
+//
+// Rendering `HomePage` needs the whole app context (nav store, index fetch, IPC),
+// which this offline harness does not have. So this part is a source guard, not a
+// render test — it fails loudly if the notice is computed and then dropped, and
+// it pins that dismissal is keyed by the backup file (a second corrupt file must
+// not be hidden by the first dismissal).
+// ---------------------------------------------------------------------------
+{
+  const home = readFileSync(path.join(clientDir, '40-home.js'), 'utf8')
+  ok('the home page computes the legacy-backup notice', home.includes('LegacyBackupNotice('))
+  ok('the home page passes a dismiss handler into ErrorBox', /onDismiss:\s*\(\)\s*=>/.test(home))
+  ok('the notice is rendered through ErrorBox', /h\(ErrorBox,\s*\{/.test(home))
+  ok('dismissal is keyed by the backup file, not a single flag',
+    /legacy-backup:\$\{(backupNotice\?\.)?backupFile/.test(home), home.match(/legacy-backup[^\n]*/)?.[0])
+  ok('the key is read on render (survives a panel remount)', home.includes('readUiFlag(noticeKey)'))
+  ok('the key is written on dismiss', /writeUiFlag\(noticeKey,\s*true\)/.test(home))
+  ok('the notice is not shown while there is nothing to say',
+    home.includes('backupNotice !== null && noticeDismissed === false'))
+  const ui = readFileSync(path.join(clientDir, '07-ui.js'), 'utf8')
+  ok('ErrorBox renders the dismiss button only when asked',
+    /props\.onDismiss !== undefined \? h\(Btn/.test(ui))
+  ok('the dismiss button is labelled for humans', ui.includes("'知道了'"))
 }
 
 console.log(`test-dataset-errorbox: ok — ${checks} checks passed`)
