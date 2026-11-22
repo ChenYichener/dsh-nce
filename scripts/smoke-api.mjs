@@ -13,6 +13,20 @@ import path from 'node:path'
 // Seed a legacy JSON progress file first so the smoke run also covers the
 // one-time migration into SQLite.
 const stateDir = path.join(os.homedir(), '.dsh', 'dsh-nce')
+
+/**
+ * `node:sqlite` only exists from Node 22.5, so on the advertised floor (Node 20)
+ * the JSON store is the only one. Assertions below branch on this instead of
+ * hard-coding "sqlite", which used to make this suite red on Node 20 itself.
+ */
+const hasSqlite = await (async () => {
+  try {
+    await import('node:sqlite')
+    return true
+  } catch {
+    return false
+  }
+})()
 await fs.mkdir(stateDir, { recursive: true })
 await fs.writeFile(path.join(stateDir, 'progress.json'), JSON.stringify({
   version: 1,
@@ -143,15 +157,25 @@ async function check(name, run) {
   }
 }
 
-await check('info + sqlite migration', async () => {
+await check('info + storage selection', async () => {
   const data = await expectOk('info')
   assert.equal(data.book.lessonCount, 144)
   assert.ok(data.wordCount > 500, `wordCount ${data.wordCount}`)
-  assert.equal(data.storage.mode, 'sqlite', 'storage should be sqlite on Node 24')
-  assert.ok(data.storage.file.endsWith('nce.sqlite'))
   const files = await fs.readdir(stateDir)
-  assert.ok(files.includes('nce.sqlite'), `files: ${files.join(',')}`)
-  assert.ok(files.some((name) => name.startsWith('progress.json.migrated-')), `legacy JSON should be renamed: ${files.join(',')}`)
+  if (hasSqlite) {
+    assert.equal(data.storage.mode, 'sqlite', 'storage should be sqlite where node:sqlite exists')
+    assert.ok(data.storage.file.endsWith('nce.sqlite'))
+    assert.ok(files.includes('nce.sqlite'), `files: ${files.join(',')}`)
+    assert.ok(files.some((name) => name.startsWith('progress.json.migrated-')), `legacy JSON should be renamed: ${files.join(',')}`)
+  } else {
+    // Node 20/18: `node:sqlite` does not exist (it landed in 22.5), so the
+    // documented JSON fallback is the only store. The JSON file IS the live
+    // store here, so the one-shot migration must NOT rename it away.
+    assert.equal(data.storage.mode, 'json', 'storage should be json without node:sqlite')
+    assert.ok(data.storage.file.endsWith('progress.json'))
+    assert.ok(files.includes('progress.json'), `files: ${files.join(',')}`)
+    assert.ok(!files.some((name) => name.startsWith('progress.json.migrated-')), `live JSON must not be renamed: ${files.join(',')}`)
+  }
 })
 
 await check('translate history is readable', async () => {
@@ -342,9 +366,9 @@ await check('SQLite review log records grades', async () => {
   }
 })
 
-await check('progress/reset clears sqlite', async () => {
+await check('progress/reset clears the store', async () => {
   const reset = await expectOk('progress/reset', { confirm: 'reset' })
-  assert.equal(reset.storage, 'sqlite')
+  assert.equal(reset.storage, hasSqlite ? 'sqlite' : 'json')
   const data = await expectOk('progress')
   assert.deepEqual(data.progress.lessons, {})
   assert.deepEqual(data.progress.words, {})

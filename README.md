@@ -140,7 +140,7 @@ need a DSH restart because both are cached in the host process.
 | Requirement | Notes |
 | --- | --- |
 | DeepSeek Harness | Plugin manifest (`dsh.bundle` patch + `dsh.client`); developed and tested with DSH 0.2.2-rc.1 and its `dsh web` / desktop web surface |
-| Node.js | ≥ 20 on the machine running DSH; the host uses `node:sqlite` and falls back to JSON when unavailable |
+| Node.js | ≥ 20 on the machine running DSH. `node:sqlite` exists from Node 22.5, so the SQLite store needs 22.5+; on Node 20 the host uses its JSON store (`storage.mode: "json"`) — same API, same UI |
 | macOS (optional) | `/usr/bin/say` is the offline read-aloud fallback; other platforms use browser speech |
 | [dsh-translate](https://github.com/ChenYichener/dsh-translate) (optional) | Adds the Edge neural voices and imports translation history as sentence cards |
 | Dataset | Installed automatically as the optional `dsh-nce-data` package |

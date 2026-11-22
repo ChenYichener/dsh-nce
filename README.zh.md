@@ -122,7 +122,7 @@ host 半或数据集改动需要重启 DSH（二者都缓存在宿主进程里�
 | 要求 | 说明 |
 | --- | --- |
 | DeepSeek Harness | 插件清单（`dsh.bundle` patch + `dsh.client`）；在 DSH 0.2.2-rc.1 的 `dsh web` / 桌面 web 界面上开发和验证 |
-| Node.js | 运行 DSH 的机器上 ≥ 20；host 半使用 `node:sqlite`，不可用时回退 JSON |
+| Node.js | 运行 DSH 的机器上 ≥ 20。`node:sqlite` 从 Node 22.5 才有，所以 SQLite 存储需要 22.5+；在 Node 20 上走 JSON 存储（`storage.mode: "json"`），API 与界面一致 |
 | macOS（可选） | `/usr/bin/say` 作为离线朗读兜底；其它平台回退浏览器语音 |
 | [dsh-translate](https://github.com/ChenYichener/dsh-translate)（可选） | 提供 Edge 神经网络音色，并把翻译历史导入为句子卡 |
 | 课程数据集 | 随可选的 `dsh-nce-data` 包自动安装 |

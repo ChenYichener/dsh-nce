@@ -29,8 +29,15 @@ NCE 的学习数据存在本机 **SQLite** 里（`node:sqlite` 内置模块，�
 而是恢复该课上次的滚动位置（`dsh-nce/scroll/v1/lesson:<课号>`）。页面位置、滚动位置、单课视频展开状态
 都属于面板 UI 状态：DSH 切换会话/菜单会卸载并重新挂载面板，这三类状态都会自动恢复。
 
-`GET` 不到数据库时（例如未来换了不支持 `node:sqlite` 的 Electron），宿主会自动回退到 JSON 文件存储，
-API 与 UI 行为不变；`/api/info` 的 `storage.mode` 会显示 `sqlite` 或 `json`。
+`GET` 不到数据库时（例如跑在 Node 20/18 上——`node:sqlite` 从 Node 22.5 才有；或未来换了不支持它的 Electron），
+宿主会改用 JSON 文件存储 `~/.dsh/dsh-nce/progress.json`，API 与 UI 行为不变；
+`/api/info` 的 `storage.mode` 会显示 `sqlite` 或 `json`。在 Node 20 上这不是「兜底」，而是**唯一**的存储路径。
+
+⚠️ 同一个 profile 在两个 Node 大版本之间来回切会看到不一样的东西：
+先在 Node 22.5+ 用过（数据在 `nce.sqlite`，旧 JSON 已改名 `progress.json.migrated-<ts>`），
+再用 Node 20 打开，`mode` 变 `json`、面板看起来是空的——**数据没被删**，它还在 `nce.sqlite` 里，
+换回 22.5+ 就回来。此时若在 Node 20 上写入，会新建一份 `progress.json`，两套存储各存各的。
+升序（20 → 22.5+）是安全的：`progress.json` 会自动导入 `nce.sqlite` 并改名留档。
 
 ## 2. 表结构（schema_version = 1）
 
