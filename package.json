@@ -1,6 +1,6 @@
 {
   "name": "dsh-nce",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "New Concept English Book 1 study panel for DeepSeek Harness: a daily learning loop (listen, dictation, reading, shadowing, back-translation, exercises) over 144 lessons, fillable exercise papers graded by your own model, Anki-style SRS flashcards, a mistake notebook, human audio, and an IPA / phonics reference.",
   "type": "module",
   "main": "index.js",
@@ -22,6 +22,7 @@
     "README.zh.md",
     "LICENSE",
     "docs/*.md",
+    "!docs/STUDY-PLAN.md",
     "scripts/**",
     "docs/screenshots/home.png",
     "docs/screenshots/lesson-exercise.png",
