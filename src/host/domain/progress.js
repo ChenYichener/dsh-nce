@@ -7,6 +7,7 @@
 
 import { LESSON_STEPS, LESSON_STATUS } from './constants.js'
 import { normalizeCard } from './srs.js'
+import { emptyStudy, normalizeStudy } from './study.js'
 
 const PROGRESS_VERSION = 1
 
@@ -21,6 +22,7 @@ export function emptyProgress() {
     videos: {},
     translations: {},
     translateDismissed: {},
+    study: emptyStudy(),
   }
 }
 
@@ -95,6 +97,7 @@ export function normalizeProgress(raw) {
       if (/^[A-Za-z0-9_-]{1,64}$/.test(id)) progress.translateDismissed[id] = true
     }
   }
+  progress.study = normalizeStudy(raw.study)
   progress.updatedAt = Number(raw.updatedAt) || 0
   return progress
 }

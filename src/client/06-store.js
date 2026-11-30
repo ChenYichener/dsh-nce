@@ -1,5 +1,6 @@
 // Layer: 06 store — depends on: 00-platform (hooks), 02-persistence (`readNav`/`writeNav`), 03-api (`api`).
-// The learning store: nav state, progress, lesson updates, word grading and video saving.
+// The learning store: nav state, progress, lesson updates, the study loop (stages,
+// lesson reviews, habit goal), word grading and video saving.
 
 // ---- learning store -------------------------------------------------------
 
@@ -93,6 +94,32 @@ function NceProvider(props) {
     return result.video
   }, [])
 
+  /** Finish (or undo) one stage of a lesson's study loop; returns `{ study, lesson, mastered }`. */
+  const studyStage = useCallback(async (id, stage, done, score) => {
+    const result = await api('study/stage', { id, stage, done: done !== false, ...(Number.isFinite(score) ? { score } : {}) })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result
+  }, [])
+
+  /** Self-rate a lesson review: again / hard / good / easy. */
+  const rateLessonReview = useCallback(async (id, rating) => {
+    const result = await api('study/review', { id, rating })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.study
+  }, [])
+
+  const enrollLessons = useCallback(async (ids) => {
+    const result = await api('study/enroll', { ids, perDay: 2 })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.enrolled
+  }, [])
+
+  const saveGoal = useCallback(async (patch) => {
+    const result = await api('study/goal', patch ?? {})
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.goal
+  }, [])
+
   const value = useMemo(() => ({
     nav,
     go,
@@ -105,7 +132,12 @@ function NceProvider(props) {
     starWord,
     gradeWord,
     saveVideo,
-  }), [nav, go, openLesson, clearLessonTab, progress, progressError, loadProgress, updateLesson, starWord, gradeWord, saveVideo])
+    studyStage,
+    rateLessonReview,
+    enrollLessons,
+    saveGoal,
+  }), [nav, go, openLesson, clearLessonTab, progress, progressError, loadProgress, updateLesson, starWord, gradeWord, saveVideo,
+    studyStage, rateLessonReview, enrollLessons, saveGoal])
 
   return h(NceContext.Provider, { value }, props.children)
 }

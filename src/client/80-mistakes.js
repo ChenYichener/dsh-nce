@@ -197,6 +197,7 @@ function MistakesPage() {
       reference: entry.reference.join('\n'),
       verdict: entry.verdict,
       comment: entry.comment,
+      model: readPrefs().aiModel,
     })
       .then((result) => {
         const text = String(result?.text ?? '').trim()

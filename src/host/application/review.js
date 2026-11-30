@@ -6,7 +6,8 @@
  */
 
 import { GRADES } from '../domain/constants.js'
-import { DAY_MS, gradeCard, isDue, localDayKey } from '../domain/srs.js'
+import { gradeCard, isDue, localDayKey } from '../domain/srs.js'
+import { touchStreak } from '../domain/study.js'
 import {
   isWordUnlocked,
   nextUnlockLesson,
@@ -160,14 +161,7 @@ export function createReviewOperations({ dataRepository, progressService, transl
         else if (grade !== 'hard') entry.right = (Number(entry.right) || 0) + 1
         progress.words[key] = entry
         progress.history[today] = (progress.history[today] ?? 0) + 1
-        if (progress.streak.lastDay !== today) {
-          const last = Date.parse(`${progress.streak.lastDay}T00:00:00`)
-          const yesterday = Date.now() - DAY_MS
-          const isConsecutive = Number.isFinite(last) && localDayKey(new Date(yesterday)) === progress.streak.lastDay
-          progress.streak.days = isConsecutive ? progress.streak.days + 1 : 1
-          progress.streak.lastDay = today
-          progress.streak.totalDays = Math.max(progress.streak.days, progress.streak.totalDays)
-        }
+        touchStreak(progress.streak, Date.now())
         return {
           card,
           word: {

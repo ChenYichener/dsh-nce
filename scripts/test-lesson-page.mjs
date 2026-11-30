@@ -111,6 +111,7 @@ const exported = new Function(
   useIndex = () => ({ data: __INDEX__, loading: false, error: null })
   return {
     LessonPage, LessonAnchorOf, LESSON_STEPS, LESSON_ANCHORS, LessonSection, LessonStepToggle,
+    nceAudioTrack, NCE_AUDIO_TRACKS, lineIndexAtTime, isDictAudioEligible, dictAudioUrl,
   }
 `,
 )((name) => {
@@ -244,13 +245,39 @@ const countClass = (classes, name) => classes.get(name) || 0
   check('header: chinese title', hasText(texts, lesson.titleZh))
   check('header: vocab count', hasText(texts, `${lesson.vocab.length} 个生词`))
   check('header: dialogue count', hasText(texts, `${lesson.dialogue.length} 句对话`))
-  check('header: three-step progress', hasText(texts, '已完成 0/3'))
+  check('header: study-loop progress (odd lesson = six stages)', hasText(texts, '闭环 0/6'))
   equal('header: read-only status badge', countClass(classes, 'nce-lesson-head-status'), 1)
   check('header: no 标记学完 button (status is edited in the course list)', findButton(tree, '标记学完') === null)
   check('header: no 重新学习 button', findButton(tree, '重新学习') === null)
 
   // Sections carry their content.
+  equal('text: original audio bar is mounted for odd lessons', countClass(classes, 'nce-audio-bar'), 1)
+  check('text: original audio bar shows badge', hasText(texts, '原声录音'))
   equal('text: one dialogue row per line', countClass(classes, 'nce-lesson-dialogue-row'), lesson.dialogue.length)
+
+  // Original audio catalog sanity: every odd lesson maps to a valid MP3 URL and aligns with lesson dialogue length.
+  const oddIds = Object.keys(exported.NCE_AUDIO_TRACKS).map(Number).sort((a, b) => a - b)
+  equal('audio: all 72 odd lessons are mapped', oddIds.length, 72)
+  equal('audio: even lessons return null track', exported.nceAudioTrack(2), null)
+  const track9 = exported.nceAudioTrack(9)
+  check('audio: lesson 9 track has encoded MP3 URL and question range',
+    track9 !== null && track9.mp3Url.startsWith('https://nce.hoothin.com/NCE1/') && track9.mp3Url.endsWith('.mp3') && Array.isArray(track9.question))
+  equal('audio: lineIndexAtTime maps mid-dialogue timestamp to line 0', exported.lineIndexAtTime(track9, track9.lines[0][0] + 0.5), 0)
+  check('audio: lesson 1 textNotes aligned to original audio', Array.isArray(exported.nceAudioTrack(1)?.notes?.[0]))
+  check('audio: dictionary eligibility accepts words, short phrases and abbreviations',
+    exported.isDictAudioEligible('handbag') && exported.isDictAudioEligible('air hostess') && exported.isDictAudioEligible('the U.S.'))
+  check('audio: dictionary eligibility rejects full sentences',
+    !exported.isDictAudioEligible('This is how your English will sound.') && !exported.isDictAudioEligible('How are you?'))
+  equal('audio: dictAudioUrl encodes US/UK accents',
+    [exported.dictAudioUrl('hello', 'us').endsWith('type=2'), exported.dictAudioUrl('hello', 'uk').endsWith('type=1')].join(','), 'true,true')
+  for (const id of oddIds) {
+    const file = JSON.parse(readFileSync(path.join(dataDir, 'lessons', `lesson-${String(id).padStart(3, '0')}.json`), 'utf8'))
+    const track = exported.nceAudioTrack(id)
+    if (track.lines.length !== (file.dialogue ?? []).length) {
+      check(`audio: lesson ${id} line count matches dialogue`, false, `${track.lines.length} vs ${(file.dialogue ?? []).length}`)
+    }
+  }
+  check('audio: all 72 tracks match their lesson dialogue array lengths', true)
   equal('words: one row per word', countClass(classes, 'nce-lesson-vocab-row'), lesson.vocab.length)
   check('words: links to 记忆卡', findButton(tree, '去记忆卡') !== null)
   equal('grammar: every text note', countClass(classes, 'nce-lesson-textnote'), lesson.textNotes.length)
@@ -275,7 +302,7 @@ const countClass = (classes, name) => classes.get(name) || 0
   }
   updateCalls.length = 0
   const { tree, texts } = renderPage('')
-  check('progress: header counts the finished step', hasText(texts, '已完成 1/3'))
+  check('progress: a ticked legacy step does not fake loop progress', hasText(texts, '闭环 0/6'))
   check('progress: finished step shows 已完成', nodeText(findClass(tree, 'nce-lesson-step-toggle')).includes('已完成'))
 
   const stepToggle = findClass(tree, 'nce-lesson-step-toggle')

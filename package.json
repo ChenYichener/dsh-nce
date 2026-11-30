@@ -1,7 +1,7 @@
 {
   "name": "dsh-nce",
-  "version": "0.1.2",
-  "description": "New Concept English Book 1 study panel for DeepSeek Harness: 144 lessons on one page (video, text + vocabulary, grammar, fillable exercise papers), homework checklist, Anki-style SRS flashcards, mistake notebook, and an IPA / phonics reference with read-aloud.",
+  "version": "0.2.0",
+  "description": "New Concept English Book 1 study panel for DeepSeek Harness: a daily learning loop (listen, dictation, reading, shadowing, back-translation, exercises) over 144 lessons, fillable exercise papers graded by your own model, Anki-style SRS flashcards, a mistake notebook, human audio, and an IPA / phonics reference.",
   "type": "module",
   "main": "index.js",
   "exports": {
@@ -23,7 +23,12 @@
     "LICENSE",
     "docs/*.md",
     "scripts/**",
-    "docs/screenshots/*.png"
+    "docs/screenshots/home.png",
+    "docs/screenshots/lesson-exercise.png",
+    "docs/screenshots/wordcards.png",
+    "docs/screenshots/review.png",
+    "docs/screenshots/phonetics.png",
+    "docs/screenshots/paper-pdf-preview.png"
   ],
   "engines": {
     "node": ">=20"
@@ -73,6 +78,7 @@
     "build:check": "node scripts/build-client.mjs --check",
     "build:data": "node scripts/build-data.mjs",
     "build:phonetics": "node scripts/build-phonetics.mjs",
+    "build:audio": "node scripts/build-audio.mjs",
     "build:bilibili": "node scripts/build-bilibili.mjs",
     "check:architecture": "node scripts/check-architecture.mjs",
     "check:fragment": "node scripts/check-fragment.mjs",
@@ -86,6 +92,7 @@
     "test:config": "node scripts/test-config.mjs",
     "smoke:api": "node scripts/smoke-api.mjs",
     "test:lesson-page": "node scripts/test-lesson-page.mjs",
+    "test:study-loop": "node scripts/test-study-loop.mjs",
     "test:dataset-errorbox": "node scripts/test-dataset-errorbox.mjs",
     "test:progress-migration": "node scripts/test-progress-migration.mjs",
     "test:storage-mismatch": "node scripts/test-storage-mismatch.mjs",

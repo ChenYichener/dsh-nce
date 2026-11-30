@@ -25,6 +25,7 @@ import { createLearningOperations } from './src/host/application/learning.js'
 import { createProgressOperations, createProgressService } from './src/host/application/progress.js'
 import { createReviewOperations } from './src/host/application/review.js'
 import { createSpeechOperations } from './src/host/application/speech.js'
+import { createStudyOperations } from './src/host/application/study.js'
 import { createTranslateService } from './src/host/application/translate.js'
 import { createConfig } from './src/host/config.js'
 import { RouteError } from './src/host/http/errors.js'
@@ -63,6 +64,7 @@ const contentOperations = createContentOperations({
   RouteError,
 })
 const learningOperations = createLearningOperations({ progressService, RouteError })
+const studyOperations = createStudyOperations({ progressService, RouteError })
 const reviewOperations = createReviewOperations({ dataRepository, progressService, translateService, RouteError })
 const gradingOperations = createGradingOperations({ dataRepository, llmGateway, RouteError })
 const explainOperations = createExplainOperations({ llmGateway, RouteError })
@@ -73,6 +75,7 @@ const progressOperations = createProgressOperations({ progressService, RouteErro
 const operations = {
   ...contentOperations,
   ...learningOperations,
+  ...studyOperations,
   ...reviewOperations,
   'translate/list': translateService['translate/list'],
   'translate/add': translateService['translate/add'],
@@ -80,6 +83,7 @@ const operations = {
   tts: speechOperations.tts,
   'paper/grade': gradingOperations.paperGrade,
   'paper/explain': explainOperations.explain,
+  'ai/models': explainOperations.models,
   'progress/reset': progressOperations.reset,
 }
 

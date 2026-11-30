@@ -234,14 +234,24 @@ ok('all registered components are functions', firstMount.registrations
 // 2. Render every page once with the fake React (render-path smoke)
 // ---------------------------------------------------------------------------
 
+// The saved nav only counts for the day it was written; a new day opens on 今日.
+const today = (() => {
+  const now = new Date()
+  const pad = (value) => String(value).padStart(2, '0')
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
+})()
 const scenarios = [
-  { name: '课程首页', nav: { page: 'home', lessonId: 0, tab: '' } },
-  { name: '单课（整课）', nav: { page: 'home', lessonId: 1, tab: '' } },
-  { name: '单课（练习锚点）', nav: { page: 'home', lessonId: 1, tab: 'exercise' } },
-  { name: '记忆卡', nav: { page: 'words', lessonId: 0, tab: '' } },
-  { name: '错题本', nav: { page: 'mistakes', lessonId: 0, tab: '' } },
-  { name: '复习', nav: { page: 'review', lessonId: 0, tab: '' } },
-  { name: '音标', nav: { page: 'phonetics', lessonId: 0, tab: '' } },
+  { name: '今日', nav: { page: 'today', lessonId: 0, tab: '', day: today } },
+  { name: '新的一天回到今日', nav: { page: 'words', lessonId: 3, tab: '', day: '2000-01-01' } },
+  { name: '课文回顾', nav: { page: 'recap', lessonId: 0, tab: '', day: today } },
+  { name: '课程首页', nav: { page: 'home', lessonId: 0, tab: '', day: today } },
+  { name: '单课（整课）', nav: { page: 'home', lessonId: 1, tab: '', day: today } },
+  { name: '单课（闭环深链）', nav: { page: 'home', lessonId: 1, tab: 'loop:dictation', day: today } },
+  { name: '单课（练习锚点）', nav: { page: 'home', lessonId: 1, tab: 'exercise', day: today } },
+  { name: '记忆卡', nav: { page: 'words', lessonId: 0, tab: '', day: today } },
+  { name: '错题本', nav: { page: 'mistakes', lessonId: 0, tab: '', day: today } },
+  { name: '复习', nav: { page: 'review', lessonId: 0, tab: '', day: today } },
+  { name: '音标', nav: { page: 'phonetics', lessonId: 0, tab: '', day: today } },
 ]
 
 for (const scenario of scenarios) {
@@ -281,8 +291,8 @@ for (const scenario of scenarios) {
 }
 
 ok('client renders every page without an error boundary hit', renderedComponents > scenarios.length, `${renderedComponents} components`)
-const navLabels = ['课程', '记忆卡', '错题本', '音标&自然拼读']
-ok('panel nav has the three current destinations', navLabels.every((label) => renderedTexts.includes(label)), renderedTexts.join('|'))
+const navLabels = ['今日', '课程', '记忆卡', '错题本', '音标&自然拼读']
+ok('panel nav has the five current destinations', navLabels.every((label) => renderedTexts.includes(label)), renderedTexts.join('|'))
 ok('removed 计划 nav entry is gone', !renderedTexts.includes('计划'))
 ok('语音 is no longer used as a nav label', !renderedTexts.includes('语音'))
 console.log(`test-client-load: ok — ${checks} checks passed, ${renderedComponents} component renders`)

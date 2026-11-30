@@ -38,11 +38,11 @@ export function createGradingOperations({ dataRepository, llmGateway, RouteError
   let aiGradeCache = { key: '', at: 0, payload: null }
 
   /** Ask the profile's default model to grade one batch of answered questions. */
-  async function llmGradePaper(ctx, lesson, items) {
+  async function llmGradePaper(ctx, lesson, items, choice) {
     const available = llmGateway.isAvailable(ctx)
-    const { provider, model } = llmGateway.currentSelection(ctx)
+    const { provider, model } = await llmGateway.selectModel(ctx, choice)
     if (!available || provider === '' || model === '') {
-      throw new RouteError(503, '当前 profile 没有可用的默认模型，无法让 AI 老师批改（先用「判对 / 判错」自评）')
+      throw new RouteError(503, '没有可用的 AI 模型，无法让 AI 老师批改（先用「判对 / 判错」自评）')
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), AI_GRADE_TIMEOUT_MS)
@@ -58,8 +58,8 @@ export function createGradingOperations({ dataRepository, llmGateway, RouteError
       const output = first.text
       if (String(output).trim() === '') {
         // Tool-call / length / error finishes produce no text at all.
-        await llmGateway.saveFailure(Number(lesson?.id) || 0, items, output, '', first.finishReason, '')
-        throw new RouteError(502, `AI 没有返回批改内容（finish: ${first.finishReason || 'unknown'}），请重试`)
+        await llmGateway.saveFailure(Number(lesson?.id) || 0, items, output, '', first.failure || first.finishReason, '')
+        throw new RouteError(502, `AI 没有返回批改内容（${llmGateway.emptyReason(first)}），请重试`)
       }
       const graded = parseAiGrades(output, items)
       if (graded !== null) return { model, items: graded }
@@ -108,12 +108,13 @@ export function createGradingOperations({ dataRepository, llmGateway, RouteError
       if (!Number.isInteger(lessonId) || lessonId < 1 || lessonId > 144) throw new RouteError(400, '课程 id 不合法')
       const items = cleanAiGradeItems(payload?.items, (status, message) => new RouteError(status, message))
       // The cache key only needs to identify the request; it stays in memory.
-      const cacheKey = JSON.stringify([lessonId, items])
+      const choice = typeof payload?.model === 'string' ? payload.model.slice(0, 200) : ''
+      const cacheKey = JSON.stringify([lessonId, items, choice])
       if (aiGradeCache.key === cacheKey && Date.now() - aiGradeCache.at < AI_GRADE_CACHE_TTL_MS) {
         return { ok: true, ...aiGradeCache.payload, cached: true }
       }
       const lesson = await dataRepository.loadLesson(lessonId)
-      const result = await llmGradePaper(ctx, lesson, items)
+      const result = await llmGradePaper(ctx, lesson, items, choice)
       aiGradeCache = { key: cacheKey, at: Date.now(), payload: result }
       return { ok: true, ...result }
     },

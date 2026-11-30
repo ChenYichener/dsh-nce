@@ -322,7 +322,7 @@ function equal(name, actual, expected) {
     items: [{ id: 'ex:0:0', prompt: 'x ___ y', answer: 'z' }],
   })
   equal('route: missing model 503', noModel.status, 503)
-  check('route: missing model says why', String(noModel.json?.error ?? '').includes('默认模型'), String(noModel.json?.error))
+  check('route: missing model says why', String(noModel.json?.error ?? '').includes('没有可用的 AI 模型'), String(noModel.json?.error))
 
   // One repair round trip: prose reply first, the model then reformats its own output.
   const repairReplies = [

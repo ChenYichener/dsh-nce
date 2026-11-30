@@ -459,7 +459,7 @@ function StorageMismatchNotice(info) {
   // ---------------------------------------------------------------------
   // 02-persistence.js
   // ---------------------------------------------------------------------
-// Layer: 02 persistence — depends on: 00-platform (`clamp`, hooks) and the browser localStorage.
+// Layer: 02 persistence — depends on: 00-platform (`clamp`, `dayKey`, hooks) and the browser localStorage.
 // Local persistence adapters: last nav position, learner preferences, scroll
 // offsets and small UI flags (the panel is unmounted when you switch DSH
 // sessions, so React state alone would forget where you were).
@@ -470,24 +470,34 @@ const NAV_KEY = 'dsh-nce/nav/v1'
 const DEFAULT_PREFS = {
   rate: 140,
   autoSpeak: false,
+  useOriginalAudio: true,
+  /** Human dictionary word accent: 'us' (美音, matches NCE audio) | 'uk' (英音). */
+  dictAccent: 'us',
   newPerDay: 10,
   translationNewPerDay: 3,
   translateAutoSync: true,
   translateListOpen: false,
   voice: 'edge:en-US-AriaNeural',
+  /** `"provider/model"` for AI 批改 / 讲解; '' = 自动（DeepSeek 优先）. */
+  aiModel: '',
 }
 
-/** Restore the last visible page/lesson so switching panels keeps your place. */
+/**
+ * Restore the last visible page/lesson so switching panels keeps your place.
+ * The first open of a new day starts on 今日 instead: the day's plan is the
+ * entry point, the remembered lesson is kept for 「继续」.
+ */
 function readNav() {
-  const fallback = { page: 'home', lessonId: 0, tab: '' }
+  const fallback = { page: 'today', lessonId: 0, tab: '' }
   if (typeof window === 'undefined') return fallback
   try {
     const raw = window.localStorage.getItem(NAV_KEY)
     if (raw === null || raw === '') return fallback
     const parsed = JSON.parse(raw)
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback
-    const pages = ['home', 'words', 'mistakes', 'review', 'phonetics']
-    const page = pages.includes(parsed.page) ? parsed.page : fallback.page
+    const pages = ['today', 'home', 'recap', 'words', 'mistakes', 'review', 'phonetics']
+    const sameDay = parsed.day === dayKey(new Date())
+    const page = sameDay && pages.includes(parsed.page) ? parsed.page : fallback.page
     const lessonIdRaw = Number(parsed.lessonId)
     const lessonId = Number.isInteger(lessonIdRaw) && lessonIdRaw >= 0 && lessonIdRaw <= 144 ? lessonIdRaw : 0
     const tab = typeof parsed.tab === 'string' ? parsed.tab : ''
@@ -499,7 +509,7 @@ function readNav() {
 
 function writeNav(nav) {
   try {
-    if (typeof window !== 'undefined') window.localStorage.setItem(NAV_KEY, JSON.stringify(nav))
+    if (typeof window !== 'undefined') window.localStorage.setItem(NAV_KEY, JSON.stringify({ ...nav, day: dayKey(new Date()) }))
   } catch {
     // Best effort.
   }
@@ -667,11 +677,14 @@ function readPrefs() {
     return {
       rate: Number.isFinite(rate) ? clamp(Math.round(rate), 80, 240) : DEFAULT_PREFS.rate,
       autoSpeak: parsed.autoSpeak === true,
+      useOriginalAudio: parsed.useOriginalAudio !== false,
+      dictAccent: parsed.dictAccent === 'uk' ? 'uk' : 'us',
       newPerDay: Number.isFinite(Number(parsed.newPerDay)) ? clamp(Math.round(Number(parsed.newPerDay)), 0, 50) : DEFAULT_PREFS.newPerDay,
       translationNewPerDay: Number.isFinite(Number(parsed.translationNewPerDay)) ? clamp(Math.round(Number(parsed.translationNewPerDay)), 0, 20) : DEFAULT_PREFS.translationNewPerDay,
       translateAutoSync: parsed.translateAutoSync !== false,
       translateListOpen: parsed.translateListOpen === true,
       voice: typeof parsed.voice === 'string' && parsed.voice !== '' ? parsed.voice : DEFAULT_PREFS.voice,
+      aiModel: typeof parsed.aiModel === 'string' && /^[^/\s]+\/\S+$/.test(parsed.aiModel) ? parsed.aiModel.slice(0, 200) : '',
     }
   } catch {
     return { ...DEFAULT_PREFS }
@@ -730,6 +743,7 @@ async function api(operation, payload, options) {
 
 /** The translation plugin hosts the same Edge neural / macOS voices we use. */
 const TRANSLATE_API = '/dsh-translate/api'
+const DICT_AUDIO_ORIGIN = 'https://dict.youdao.com/dictvoice'
 const VOICE_PREVIEW_TEXT = 'This is how your English will sound.'
 /** Same labels and order as the translation panel. */
 const SPEECH_RATE_OPTIONS = [
@@ -818,8 +832,57 @@ async function fetchAudioUrl(text, voice, rate) {
 
 const audioState = { playing: false, text: '' }
 const audioListeners = new Set()
+const audioStoppers = new Set()
 const audioCache = new Map()
+const dictAudioFailed = new Set()
 let audioElement = null
+let speechSeq = 0
+
+/** Allow higher-layer audio engines (e.g. NCE original MP3) to stop cleanly when TTS starts. */
+function registerAudioStopper(stopper) {
+  if (typeof stopper === 'function') audioStoppers.add(stopper)
+}
+
+/** Single words, short phrases and abbreviations (e.g. "handbag", "air hostess", "the U.S.") fit human dictionary audio. */
+function isDictAudioEligible(text) {
+  const value = String(text ?? '').trim()
+  if (value === '' || value.length > 36) return false
+  if (/[?!,:;()[\]"]/.test(value)) return false
+  if (!/^[A-Za-z][A-Za-z0-9'.\- ]*$/.test(value)) return false
+  const words = value.split(/\s+/).filter(Boolean)
+  return words.length >= 1 && words.length <= 3
+}
+
+function dictAudioUrl(word, accent) {
+  const type = accent === 'uk' ? 1 : 2
+  return `${DICT_AUDIO_ORIGIN}?audio=${encodeURIComponent(word)}&type=${type}`
+}
+
+function playDictAudioUrl(url, displayText, playbackRate, seq) {
+  if (typeof Audio === 'undefined') return Promise.resolve(false)
+  const element = audioElementOf()
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      element.removeEventListener('error', onFail)
+      resolve(ok)
+    }
+    const onFail = () => finish(false)
+    const timer = setTimeout(() => finish(false), 6000)
+    element.addEventListener('error', onFail)
+    element.src = url
+    try {
+      element.playbackRate = playbackRate
+    } catch {
+      // Best effort.
+    }
+    setAudioState(true, displayText)
+    element.play().then(() => finish(speechSeq === seq)).catch(() => finish(false))
+  })
+}
 
 function emitAudio() {
   const snapshot = { playing: audioState.playing, text: audioState.text }
@@ -848,7 +911,17 @@ function audioElementOf() {
   return element
 }
 
-function stopSpeech() {
+function stopSpeech(options) {
+  speechSeq += 1
+  if (options?.keepExternal !== true) {
+    for (const stopper of audioStoppers) {
+      try {
+        stopper()
+      } catch {
+        // Keep the rest of teardown alive.
+      }
+    }
+  }
   if (typeof window !== 'undefined' && window.speechSynthesis !== undefined) {
     try {
       window.speechSynthesis.cancel()
@@ -886,9 +959,11 @@ function speakWithBrowser(text) {
 }
 
 /**
- * Speak one English word/sentence through the same voice pipeline as the
- * translation panel (Edge neural voices, macOS voices as fallback); the Web
- * Speech API is only used when both hosts are unavailable.
+ * Speak one English word/sentence:
+ * - Words / short phrases (1–3 words) use real human dictionary MP3 audio when
+ *   `useOriginalAudio` is enabled, falling back automatically if offline;
+ * - Sentences and fallbacks run through the shared translation-plugin Edge /
+ *   macOS TTS pipeline, with browser Web Speech as the last resort.
  */
 async function playText(text, options) {
   const value = String(text ?? '').trim()
@@ -897,12 +972,25 @@ async function playText(text, options) {
   const prefs = readPrefs()
   const rate = options?.rate ?? prefs.rate
   const voice = options?.voice ?? prefs.voice
-  const cacheKey = `${voice}\u0000${rate}\u0000${trimmed}`
   stopSpeech()
+  const seq = speechSeq
+
+  if (prefs.useOriginalAudio !== false && options?.forceTts !== true && isDictAudioEligible(trimmed)) {
+    const accent = prefs.dictAccent === 'uk' ? 'uk' : 'us'
+    const dictKey = `${accent}\u0000${trimmed.toLowerCase()}`
+    if (!dictAudioFailed.has(dictKey)) {
+      const ok = await playDictAudioUrl(dictAudioUrl(trimmed, accent), trimmed, rate <= 105 ? 0.85 : 1, seq)
+      if (ok || speechSeq !== seq) return
+      if (dictAudioFailed.size < 200) dictAudioFailed.add(dictKey)
+    }
+  }
+
+  const cacheKey = `${voice}\u0000${rate}\u0000${trimmed}`
   try {
     let url = audioCache.get(cacheKey)
     if (url === undefined) {
       url = await fetchAudioUrl(trimmed, voice, rate)
+      if (speechSeq !== seq) return
       if (url === null) throw new Error('tts unavailable')
       if (audioCache.size >= 120) {
         const first = audioCache.keys().next().value
@@ -916,14 +1004,21 @@ async function playText(text, options) {
       }
       audioCache.set(cacheKey, url)
     }
+    if (speechSeq !== seq) return
     const element = audioElementOf()
     element.src = url
+    try {
+      element.playbackRate = 1
+    } catch {
+      // Best effort.
+    }
     setAudioState(true, trimmed)
     await element.play().catch(() => {
       setAudioState(false, '')
       throw new Error('playback blocked')
     })
   } catch (error) {
+    if (speechSeq !== seq) return
     if (!speakWithBrowser(trimmed)) setAudioState(false, '')
     else if (isAbortError(error)) setAudioState(false, '')
   }
@@ -1045,7 +1140,8 @@ function useLesson(id) {
   // 06-store.js
   // ---------------------------------------------------------------------
 // Layer: 06 store — depends on: 00-platform (hooks), 02-persistence (`readNav`/`writeNav`), 03-api (`api`).
-// The learning store: nav state, progress, lesson updates, word grading and video saving.
+// The learning store: nav state, progress, lesson updates, the study loop (stages,
+// lesson reviews, habit goal), word grading and video saving.
 
 // ---- learning store -------------------------------------------------------
 
@@ -1139,6 +1235,32 @@ function NceProvider(props) {
     return result.video
   }, [])
 
+  /** Finish (or undo) one stage of a lesson's study loop; returns `{ study, lesson, mastered }`. */
+  const studyStage = useCallback(async (id, stage, done, score) => {
+    const result = await api('study/stage', { id, stage, done: done !== false, ...(Number.isFinite(score) ? { score } : {}) })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result
+  }, [])
+
+  /** Self-rate a lesson review: again / hard / good / easy. */
+  const rateLessonReview = useCallback(async (id, rating) => {
+    const result = await api('study/review', { id, rating })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.study
+  }, [])
+
+  const enrollLessons = useCallback(async (ids) => {
+    const result = await api('study/enroll', { ids, perDay: 2 })
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.enrolled
+  }, [])
+
+  const saveGoal = useCallback(async (patch) => {
+    const result = await api('study/goal', patch ?? {})
+    if (result.progress !== undefined) setProgress(result.progress)
+    return result.goal
+  }, [])
+
   const value = useMemo(() => ({
     nav,
     go,
@@ -1151,7 +1273,12 @@ function NceProvider(props) {
     starWord,
     gradeWord,
     saveVideo,
-  }), [nav, go, openLesson, clearLessonTab, progress, progressError, loadProgress, updateLesson, starWord, gradeWord, saveVideo])
+    studyStage,
+    rateLessonReview,
+    enrollLessons,
+    saveGoal,
+  }), [nav, go, openLesson, clearLessonTab, progress, progressError, loadProgress, updateLesson, starWord, gradeWord, saveVideo,
+    studyStage, rateLessonReview, enrollLessons, saveGoal])
 
   return h(NceContext.Provider, { value }, props.children)
 }
@@ -1189,6 +1316,10 @@ const ICONS = {
     ['path', { d: 'M18.5 5.5a9 9 0 0 1 0 13' }],
   ],
   play: [['path', { d: 'm7 4 13 8-13 8V4z' }]],
+  pause: [
+    ['rect', { x: 6, y: 4, width: 4, height: 16, rx: 1 }],
+    ['rect', { x: 14, y: 4, width: 4, height: 16, rx: 1 }],
+  ],
   star: [['path', { d: 'm12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.5l6.1-.9L12 3z' }]],
   check: [['path', { d: 'm20 6-11 11-5-5' }]],
   refresh: [
@@ -1418,8 +1549,11 @@ function Bar(props) {
 function Speaker(props) {
   const speaking = useSpeaking()
   const text = String(props.text ?? '').trim()
-  const active = text !== '' && speaking.playing && speaking.text === (text.length > 280 ? text.slice(0, 280) : text)
-  if (text === '') return null
+  const custom = typeof props.onPlay === 'function'
+  const active = custom
+    ? props.active === true
+    : text !== '' && speaking.playing && speaking.text === (text.length > 280 ? text.slice(0, 280) : text)
+  if (!custom && text === '') return null
   return h(Btn, {
     kind: 'quiet',
     size: props.size ?? 'sm',
@@ -1429,7 +1563,8 @@ function Speaker(props) {
     className: cx('nce-speaker', props.className),
     onClick: (event) => {
       event?.stopPropagation?.()
-      if (active) stopSpeech()
+      if (custom) props.onPlay()
+      else if (active) stopSpeech()
       else playText(text)
     },
   })
@@ -1497,12 +1632,129 @@ function VoiceMenu() {
           }, option.label))),
         h('div', { className: 'nce-voice-row' },
           h(Chip, {
+            active: prefs.useOriginalAudio,
+            title: '课文优先播放新概念原声录音，单词/音标优先播放真人词典发音',
+            onClick: () => update({ useOriginalAudio: !prefs.useOriginalAudio }),
+          }, prefs.useOriginalAudio ? '真人原声 开' : '真人原声 关'),
+          prefs.useOriginalAudio
+            ? h(Chip, {
+              active: prefs.dictAccent === 'us',
+              title: '单词与音标使用美式真人发音（与课文录音口音一致）',
+              onClick: () => update({ dictAccent: 'us' }),
+            }, '单词美音')
+            : null,
+          prefs.useOriginalAudio
+            ? h(Chip, {
+              active: prefs.dictAccent === 'uk',
+              title: '单词与音标使用英式真人发音（与课本音标一致）',
+              onClick: () => update({ dictAccent: 'uk' }),
+            }, '单词英音')
+            : null,
+          h(Chip, {
             active: prefs.autoSpeak,
             onClick: () => update({ autoSpeak: !prefs.autoSpeak }),
           }, prefs.autoSpeak ? '自动朗读 开' : '自动朗读 关')),
         h('div', { className: 'nce-voice-foot' },
-          h('span', { className: 'nce-voice-note' }, '与翻译插件同一套音色'),
+          h('span', { className: 'nce-voice-note' }, prefs.useOriginalAudio ? '课文原声 + 真人词典 · 其余走 TTS' : '与翻译插件同一套音色'),
           h(Btn, { kind: 'primary', size: 'sm', icon: 'play', onClick: preview }, '试听')))
+      : null)
+}
+
+/** Short label for a model id: drop the provider prefix noise. */
+function aiModelLabel(entry) {
+  return entry?.name || entry?.id || ''
+}
+
+/**
+ * AI 老师 model picker (批改 + 讲解). 自动 = DeepSeek first, then the profile's
+ * default model; a picked model is remembered in prefs and sent with each call.
+ */
+function AiModelMenu() {
+  const [prefs, setPrefs] = useState(readPrefs)
+  const [open, setOpen] = useState(false)
+  const [state, setState] = useState({ loading: false, models: null, selected: null, error: null })
+  const rootRef = useRef(null)
+
+  const load = (choice) => {
+    setState((previous) => ({ ...previous, loading: true, error: null }))
+    api('ai/models', { model: choice })
+      .then((result) => setState({ loading: false, models: Array.isArray(result.models) ? result.models : [], selected: result.selected ?? null, error: null }))
+      .catch((error) => setState({ loading: false, models: [], selected: null, error }))
+  }
+
+  useEffect(() => {
+    if (!open) return undefined
+    if (state.models === null) load(prefs.aiModel)
+    const onPointerDown = (event) => {
+      if (rootRef.current !== null && !rootRef.current.contains(event.target)) setOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const choose = (value) => {
+    setPrefs(writePrefs({ aiModel: value }))
+    load(value)
+  }
+
+  const models = state.models ?? []
+  const selected = state.selected
+  const resolved = selected !== null ? models.find((entry) => entry.provider === selected.provider && entry.id === selected.model) : undefined
+  const resolvedLabel = resolved !== undefined ? aiModelLabel(resolved) : selected?.model ?? ''
+  const stale = prefs.aiModel !== '' && selected !== null && selected.source !== 'choice'
+  const groups = []
+  for (const entry of models) {
+    const last = groups[groups.length - 1]
+    if (last !== undefined && last.provider === entry.provider) last.models.push(entry)
+    else groups.push({ provider: entry.provider, models: [entry] })
+  }
+
+  return h('div', { className: 'nce-voice nce-ai-model', ref: rootRef },
+    h(Btn, {
+      kind: 'quiet',
+      size: 'sm',
+      icon: 'spark',
+      active: open,
+      title: 'AI 老师用哪个模型批改和讲解',
+      onClick: () => setOpen((value) => !value),
+    }, 'AI 模型'),
+    open
+      ? h('div', { className: 'nce-voice-pop' },
+        h('div', { className: 'nce-voice-head' },
+          h('span', null, 'AI 老师模型'),
+          h('span', { className: 'nce-voice-engine' }, '练习卷批改 · 错题讲解')),
+        state.error !== null
+          ? h('p', { className: 'nce-ai-model-note is-error' }, errorMessage(state.error, '读取模型列表失败'))
+          : h('select', {
+            className: 'nce-voice-select',
+            value: prefs.aiModel,
+            disabled: state.loading && state.models === null,
+            'aria-label': 'AI 老师模型',
+            onChange: (event) => choose(event.target.value),
+          },
+          h('option', { value: '' }, '自动（DeepSeek 优先）'),
+          prefs.aiModel !== '' && !models.some((entry) => `${entry.provider}/${entry.id}` === prefs.aiModel)
+            ? h('option', { value: prefs.aiModel }, `${prefs.aiModel}（不可用）`)
+            : null,
+          groups.map((group) => h('optgroup', { key: group.provider, label: group.provider },
+            group.models.map((entry) => h('option', { key: entry.id, value: `${entry.provider}/${entry.id}` }, aiModelLabel(entry)))))),
+        h('p', { className: cx('nce-ai-model-note', stale && 'is-error') },
+          state.loading
+            ? '正在读取可用模型…'
+            : selected === null || resolvedLabel === ''
+              ? '当前没有可用的模型：先在 DSH 设置里配置一个模型。'
+              : stale
+                ? `选择的模型现在不可用，本次会用 ${resolvedLabel}。`
+                : prefs.aiModel === ''
+                  ? `当前使用：${resolvedLabel}。批改不需要深度思考，默认选快的。`
+                  : `当前使用：${resolvedLabel}`))
       : null)
 }
 
@@ -1721,6 +1973,8 @@ addCss(`
   .nce-voice-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
   .nce-voice-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 11px; }
   .nce-voice-note { font-size: 10.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-ai-model-note { margin: 9px 0 0; font-size: 11px; line-height: 1.6; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-ai-model-note.is-error { color: var(--dsw-alias-state-danger-primary, #d64545); }
 
   @media (max-width: 720px) {
     .nce-wrap { padding: 14px 14px 48px; }
@@ -4024,6 +4278,421 @@ function PaperWrongRows(model, paper) {
 }
 
   // ---------------------------------------------------------------------
+  // 12-study-domain.js
+  // ---------------------------------------------------------------------
+// Layer: 12 study domain — depends on: 00-platform (`dayKey`, `clamp`), 01-domain (`lessonStateOf`); pure, no React/DOM/storage/network.
+// The learning-loop model the panel is organised around: loop stages and the
+// method behind each, lesson-level spaced review, dictation / back-translation
+// scoring, the habit chain and the finish-date forecast.
+
+/**
+ * One lesson = one loop. Order follows the most-agreed NCE routine (盲听 →
+ * 听写 → 精读 → 跟读 → 回译 → 练习) and Alexander's own preface: 先听后说、
+ * 先说后读、先读后写. Each stage names the evidence it leans on, so the panel
+ * can say *why* instead of only *what*.
+ */
+const STUDY_STAGE_META = {
+  listen: {
+    id: 'listen', label: '盲听', icon: 'headphones', minutes: 5,
+    goal: '不看原文听 3 遍，先抓大意',
+    why: '先听后说：先让耳朵接触完整语流，再看文字（亚历山大前言；Krashen 可理解输入）。',
+  },
+  dictation: {
+    id: 'dictation', label: '听写', icon: 'pen', minutes: 10,
+    goal: '逐句听写，对照原文标出听错 / 拼错的词',
+    why: '主动注意到「差距」才会学进去（Schmidt 注意假说）；同时练听力和拼写。',
+  },
+  intensive: {
+    id: 'intensive', label: '精读', icon: 'book', minutes: 15,
+    goal: '看视频 + 课文 + 生词 + 语法，逐句弄懂',
+    why: '先理解再记忆：不理解的死记会很快遗忘（避雷清单第 2 条）。',
+  },
+  shadow: {
+    id: 'shadow', label: '跟读', icon: 'sound', minutes: 10,
+    goal: '逐句模仿语音语调，录音和原声对比',
+    why: 'Shadowing 训练语音与语块自动化（Kadota 2019），直接对抗哑巴英语。',
+  },
+  backtrans: {
+    id: 'backtrans', label: '回译', icon: 'translate', minutes: 8,
+    goal: '看中文写回英文，再和原文逐词对比',
+    why: '提取练习（testing effect）是被验证最有效的学习法之一（Roediger & Karpicke 2006）；富兰克林式回译。',
+  },
+  exercise: {
+    id: 'exercise', label: '练习', icon: 'list', minutes: 15,
+    goal: '做练习卷，AI 批改，错题进错题本',
+    why: '即时反馈 + 针对弱点的刻意练习（Ericsson）；错题必须回到语法点。',
+  },
+}
+
+const STUDY_STAGE_ORDER = ['listen', 'dictation', 'intensive', 'shadow', 'backtrans', 'exercise']
+
+/** Odd lessons carry the text; even lessons are drill lessons (no recitation needed). */
+function stagesForLesson(id) {
+  return Number(id) % 2 === 1 ? STUDY_STAGE_ORDER.slice() : ['dictation', 'intensive', 'exercise']
+}
+
+/** Lesson review ladder (days) — mirrors the host's `LESSON_REVIEW_DAYS`. */
+const LESSON_REVIEW_LADDER = [1, 3, 7, 14, 30, 60]
+
+const LESSON_REVIEW_RATINGS = [
+  { id: 'again', label: '忘了', hint: '明天再来' },
+  { id: 'hard', label: '模糊', hint: '间隔减半' },
+  { id: 'good', label: '记得', hint: '进入下一档' },
+  { id: 'easy', label: '轻松', hint: '跳一档' },
+]
+
+/** The learner's study-loop state for one lesson, with legacy lessons folded in. */
+function lessonStudyOf(progress, id) {
+  const raw = progress?.study?.lessons?.[String(id)] ?? null
+  const plan = stagesForLesson(id)
+  const stages = {}
+  for (const name of plan) stages[name] = Number(raw?.stages?.[name]) > 0
+  const lesson = lessonStateOf(progress, id)
+  // Lessons finished before the loop existed count as walked through.
+  const legacyDone = lesson.status === 'done' && (raw === null || Object.keys(raw.stages ?? {}).length === 0)
+  const doneCount = legacyDone ? plan.length : plan.filter((name) => stages[name]).length
+  const next = legacyDone ? '' : plan.find((name) => !stages[name]) ?? ''
+  return {
+    plan,
+    stages,
+    doneCount,
+    next,
+    legacyDone,
+    mastered: Number(raw?.masteredAt) > 0 || legacyDone,
+    scores: raw?.scores ?? {},
+    review: raw?.review ?? null,
+  }
+}
+
+/** Mastered lessons whose review is due by `now`, oldest due first. */
+function lessonReviewQueue(progress, now) {
+  const due = []
+  for (const [id, entry] of Object.entries(progress?.study?.lessons ?? {})) {
+    const at = Number(entry?.review?.due)
+    if (Number.isFinite(at) && at > 0 && at <= now) due.push({ id: Number(id), due: at, step: Number(entry.review.step) || 0 })
+  }
+  return due.sort((left, right) => left.due - right.due || left.id - right.id)
+}
+
+/** Finished lessons that never entered the review ladder (studied before v0.2). */
+function unscheduledDoneLessons(progress) {
+  const ids = []
+  for (const [id, entry] of Object.entries(progress?.lessons ?? {})) {
+    if (entry?.status !== 'done') continue
+    if (progress?.study?.lessons?.[id]?.review) continue
+    ids.push(Number(id))
+  }
+  return ids.sort((left, right) => left - right)
+}
+
+function nextReviewLabel(review, now) {
+  const at = Number(review?.due)
+  if (!Number.isFinite(at) || at <= 0) return ''
+  const days = Math.ceil((at - now) / 86_400_000)
+  if (days <= 0) return '今天回顾'
+  if (days === 1) return '明天回顾'
+  return `${days} 天后回顾`
+}
+
+// ---- dictation / back-translation scoring ----------------------------------
+
+const STUDY_CONTRACTIONS = {
+  "it's": 'it is', "that's": 'that is', "what's": 'what is', "where's": 'where is', "who's": 'who is',
+  "he's": 'he is', "she's": 'she is', "there's": 'there is', "here's": 'here is', "how's": 'how is',
+  "i'm": 'i am', "you're": 'you are', "we're": 'we are', "they're": 'they are',
+  "isn't": 'is not', "aren't": 'are not', "wasn't": 'was not', "weren't": 'were not',
+  "don't": 'do not', "doesn't": 'does not', "didn't": 'did not', "can't": 'can not', 'cannot': 'can not',
+  "won't": 'will not', "haven't": 'have not', "hasn't": 'has not', "i've": 'i have', "you've": 'you have',
+  "we've": 'we have', "they've": 'they have', "i'll": 'i will', "you'll": 'you will', "let's": 'let us',
+}
+
+/** Lower-case word tokens; punctuation and common contractions are not scored. */
+function studyTokens(text) {
+  const words = String(text ?? '')
+    .toLowerCase()
+    .replace(/[’‘`]/g, "'")
+    .replace(/[^a-z0-9'\s-]/g, ' ')
+    .replace(/(^|\s)'+|'+(?=\s|$)/g, ' ')
+    .split(/[\s-]+/)
+    .filter(Boolean)
+  const out = []
+  for (const word of words) {
+    const expanded = STUDY_CONTRACTIONS[word]
+    if (expanded !== undefined) out.push(...expanded.split(' '))
+    else out.push(word)
+  }
+  return out
+}
+
+/**
+ * Word-level diff of an answer against the original (LCS alignment).
+ * Returns `{ parts, score, correct, total }`; each part is
+ * `{ kind: 'ok' | 'miss' | 'wrong' | 'extra', word, typed? }`.
+ */
+function compareSentence(expected, typed) {
+  const want = studyTokens(expected)
+  const got = studyTokens(typed)
+  const rows = want.length + 1
+  const cols = got.length + 1
+  const table = new Array(rows * cols).fill(0)
+  for (let i = want.length - 1; i >= 0; i -= 1) {
+    for (let j = got.length - 1; j >= 0; j -= 1) {
+      table[i * cols + j] = want[i] === got[j]
+        ? table[(i + 1) * cols + j + 1] + 1
+        : Math.max(table[(i + 1) * cols + j], table[i * cols + j + 1])
+    }
+  }
+  const raw = []
+  let i = 0
+  let j = 0
+  while (i < want.length || j < got.length) {
+    if (i < want.length && j < got.length && want[i] === got[j]) {
+      raw.push({ kind: 'ok', word: want[i] })
+      i += 1
+      j += 1
+    } else if (j < got.length && (i >= want.length || table[i * cols + j + 1] >= table[(i + 1) * cols + j])) {
+      raw.push({ kind: 'extra', word: got[j] })
+      j += 1
+    } else {
+      raw.push({ kind: 'miss', word: want[i] })
+      i += 1
+    }
+  }
+  // A missed word next to an extra one is a misspelling / mishearing.
+  const parts = []
+  for (let index = 0; index < raw.length; index += 1) {
+    const part = raw[index]
+    const peer = raw[index + 1]
+    if (peer !== undefined && ((part.kind === 'miss' && peer.kind === 'extra') || (part.kind === 'extra' && peer.kind === 'miss'))) {
+      const missed = part.kind === 'miss' ? part : peer
+      const extra = part.kind === 'extra' ? part : peer
+      parts.push({ kind: 'wrong', word: missed.word, typed: extra.word })
+      index += 1
+    } else {
+      parts.push(part)
+    }
+  }
+  const correct = parts.filter((part) => part.kind === 'ok').length
+  const extras = parts.filter((part) => part.kind === 'extra').length
+  const total = want.length
+  const score = total === 0 ? 100 : clamp(Math.round((correct / (total + extras * 0.5)) * 100), 0, 100)
+  return { parts, score, correct, total }
+}
+
+/** Words the learner got wrong or missed — the spelling list worth drilling. */
+function missedWords(results) {
+  const seen = new Set()
+  for (const result of results) {
+    for (const part of result?.parts ?? []) {
+      if ((part.kind === 'wrong' || part.kind === 'miss') && part.word.length > 2) seen.add(part.word)
+    }
+  }
+  return [...seen]
+}
+
+// ---- habit chain ------------------------------------------------------------
+
+/** Days with any study action: word reviews (`history`) or loop/review steps (`study.days`). */
+function activeDaySet(progress) {
+  const days = new Set()
+  for (const [day, count] of Object.entries(progress?.history ?? {})) if (Number(count) > 0) days.add(day)
+  for (const [day, count] of Object.entries(progress?.study?.days ?? {})) if (Number(count) > 0) days.add(day)
+  return days
+}
+
+function studyDayOffset(now, offset) {
+  const date = new Date(now)
+  date.setHours(12, 0, 0, 0)
+  date.setDate(date.getDate() + offset)
+  return date
+}
+
+/** Monday-first week of `now`: `[{ key, label, active, today, future }]`. */
+function weekStrip(active, now) {
+  const weekday = (new Date(now).getDay() + 6) % 7
+  const labels = ['一', '二', '三', '四', '五', '六', '日']
+  return labels.map((label, index) => {
+    const key = dayKey(studyDayOffset(now, index - weekday))
+    return { key, label, active: active.has(key), today: index === weekday, future: index > weekday }
+  })
+}
+
+/** `weeks` columns of 7 days ending this week, for the chain heat-map. */
+function chainCalendar(active, now, weeks) {
+  const weekday = (new Date(now).getDay() + 6) % 7
+  const start = -weekday - (weeks - 1) * 7
+  const columns = []
+  for (let week = 0; week < weeks; week += 1) {
+    const days = []
+    for (let day = 0; day < 7; day += 1) {
+      const offset = start + week * 7 + day
+      const key = dayKey(studyDayOffset(now, offset))
+      days.push({ key, active: active.has(key), future: offset > 0, today: offset === 0 })
+    }
+    columns.push(days)
+  }
+  return columns
+}
+
+/** Current run of active days ending today (or yesterday, if today is still open). */
+function currentChain(active, now) {
+  let offset = active.has(dayKey(studyDayOffset(now, 0))) ? 0 : -1
+  let count = 0
+  while (active.has(dayKey(studyDayOffset(now, offset)))) {
+    count += 1
+    offset -= 1
+  }
+  return count
+}
+
+/** "Never miss twice": yesterday was missed but the day before was not. */
+function missedOnce(active, now) {
+  return !active.has(dayKey(studyDayOffset(now, 0)))
+    && !active.has(dayKey(studyDayOffset(now, -1)))
+    && active.has(dayKey(studyDayOffset(now, -2)))
+}
+
+// ---- progress forecast --------------------------------------------------------
+
+/** Finished lessons and a finish-date forecast from the last 14 days' pace. */
+function bookForecast(progress, total, now) {
+  let done = 0
+  let recent = 0
+  for (const [id, entry] of Object.entries(progress?.lessons ?? {})) {
+    if (entry?.status !== 'done') continue
+    done += 1
+    const at = Number(progress?.study?.lessons?.[id]?.masteredAt) || Number(entry.updatedAt) || 0
+    if (at > now - 14 * 86_400_000) recent += 1
+  }
+  const remaining = Math.max(0, total - done)
+  const perDay = recent / 14
+  if (remaining === 0) return { done, remaining, perWeek: Math.round(perDay * 70) / 10, finish: '' }
+  if (perDay <= 0) return { done, remaining, perWeek: 0, finish: '' }
+  const finish = dayKey(studyDayOffset(now, Math.ceil(remaining / perDay)))
+  return { done, remaining, perWeek: Math.round(perDay * 70) / 10, finish }
+}
+
+/** The NCE1 phase a lesson belongs to (matches the book's four groups). */
+function studyPhaseOf(id) {
+  const value = Number(id) || 1
+  if (value <= 30) return { index: 1, label: '基础', focus: '音标、this/that、a/an、所有格、现在进行时' }
+  if (value <= 67) return { index: 2, label: '句型', focus: '一般现在时、情态动词、there be、句型转换' }
+  if (value <= 111) return { index: 3, label: '扩展', focus: '过去时、将来时、完成体初步、长课文复述' }
+  return { index: 4, label: '综合', focus: '被动、条件、比较；输出与结业' }
+}
+
+  // ---------------------------------------------------------------------
+  // generated/13-nce-audio.js
+  // ---------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Built-in original human audio tracks for New Concept English Book 1.
+//
+// GENERATED by scripts/build-audio.mjs from https://nce.hoothin.com
+// — do not edit by hand; re-run the script to refresh.
+// 72 odd lessons mapped, 860/860 dialogue lines and 99/252 text notes aligned
+// (0 without a question cue), synced 2026-11-24.
+// ---------------------------------------------------------------------------
+
+const NCE_AUDIO_SOURCE = {
+  origin: "https://nce.hoothin.com",
+  book: "NCE1",
+  lessons: 72,
+}
+
+/** lessonId -> [filename, bodyStartSec, questionRange | null, lineRanges, noteRanges?] */
+const NCE_AUDIO_TRACKS = {
+  1: ["001&002－Excuse Me",15.11,[10.8,15.11],[[15.11,16.66],[16.66,18.26],[18.26,21.44],[21.44,23.17],[23.17,26.73],[26.73,29.49],[29.49,0]],{"0":[15.11,16.66],"1":[21.44,23.17]}],
+  3: ["003&004－Sorry, Sir.",17.56,[11.71,17.56],[[17.56,22],[22,25.03],[25.03,26.86],[26.86,29.09],[29.09,33.72],[33.72,37.39],[37.39,39.67],[39.67,42.56],[42.56,45.69],[45.69,47.76],[47.76,50.53],[50.53,0]],{"3":[45.69,47.76]}],
+  5: ["005&006－Nice to Meet You.",14.23,[9.95,14.23],[[14.23,16.07],[16.07,19.72],[19.72,28.99],[28.99,34.56],[34.56,37.33],[37.33,42.25],[42.25,44.81],[44.81,49.26],[49.26,51.65],[51.65,56.2],[56.2,58.56],[58.56,64.21],[64.21,0]],{"0":[14.23,16.07],"1":[19.72,23.61],"2":[34.56,37.33]}],
+  7: ["007&008－Are You a Teacher",15.24,[10.97,15.24],[[15.24,20.61],[20.61,25.7],[25.7,27.9],[27.9,30.38],[30.38,33.22],[33.22,36.54],[36.54,40.1],[40.1,43.55],[43.55,46.12],[46.12,48.45],[48.45,50.64],[50.64,54.18],[54.18,56.34],[56.34,0]],{"1":[48.45,50.64],"2":[36.54,40.1]}],
+  9: ["009&010－How Are You Today",15.17,[11.54,15.17],[[15.17,17.19],[17.19,19.02],[19.02,21.69],[21.69,25.76],[25.76,28.79],[28.79,30.8],[30.8,34.95],[34.95,39.2],[39.2,42.76],[42.76,0]],{"0":[19.02,21.69],"1":[24.28,25.76],"2":[40.7,42.76]}],
+  11: ["011&012－Is This Your Shirt",17.18,[13.23,17.18],[[17.18,20.08],[20.08,23.18],[23.18,27.86],[27.86,33.31],[33.31,36.52],[36.52,42.22],[42.22,43.78],[43.78,45.35],[45.35,47.38],[47.38,48.8],[48.8,51.54],[51.54,0]],{"0":[17.18,20.08],"1":[33.31,36.52],"2":[48.8,50.45]}],
+  13: ["013&014－A New Dress",16.67,[11.72,16.67],[[16.67,20.46],[20.46,22.52],[22.52,25.78],[25.78,27.53],[27.53,30.79],[30.79,36.16],[36.16,39.22],[39.22,41.62],[41.62,47.12],[47.12,0]],{"1":[22.52,25.78]}],
+  15: ["015&016－Your Passports, Please.",18.83,[12.3,18.83],[[18.83,21.4],[21.4,26.63],[26.63,30.21],[30.21,37.46],[37.46,40.57],[40.57,43.15],[43.15,46.07],[46.07,48.94],[48.94,56.09],[56.09,58.86],[58.86,61.87],[61.87,65.41],[65.41,68.66],[68.66,70.78],[70.78,0]]],
+  17: ["017&018－How do you do",19.59,[12.62,19.59],[[19.59,25.19],[25.19,28.45],[28.45,35.3],[35.3,38.4],[38.4,46.6],[46.6,50.9],[50.9,57.42],[57.42,60.67],[60.67,67.95],[67.95,73.28],[73.28,77.03],[77.03,0]],{"0":[35.3,38.4]}],
+  19: ["019&020－Tired and Thirsty",17.95,[12.28,17.95],[[17.95,20.85],[20.85,22.71],[22.71,25.26],[25.26,27.82],[27.82,30.11],[30.11,32.52],[32.52,36.94],[36.94,40.68],[40.68,43.66],[43.66,46.09],[46.09,49.82],[49.82,52.89],[52.89,0]]],
+  21: ["021&022－Which Book",16.7,[11.53,16.7],[[16.7,20.22],[20.22,21.83],[21.83,24.33],[24.33,29.44],[29.44,30.97],[30.97,32.78],[32.78,34.81],[34.81,0]],{"0":[16.7,20.22],"1":[20.22,21.83],"2":[21.83,24.33]}],
+  23: ["023&024－Which Glasses",17.14,[11.83,17.14],[[17.14,21.18],[21.18,23.28],[23.28,25.83],[25.83,31.4],[31.4,32.84],[32.84,34.98],[34.98,37.13],[37.13,0]],{"1":[25.83,28.58],"2":[28.58,31.4]}],
+  25: ["025&026－Mrs. Smith's Kitchen",18.31,[6.61,18.31],[[18.31,23.12],[23.12,27.71],[27.71,31.62],[31.62,35.03],[35.03,39.62],[39.62,42.95],[42.95,46.22],[46.22,51.54],[51.54,55.27],[55.27,59.1],[59.1,63.83],[63.83,0]]],
+  27: ["027&028－Mrs. Smith's Living Room",16.76,[12.77,16.76],[[16.76,21.63],[21.63,26.4],[26.4,31.28],[31.28,36.45],[36.45,40.44],[40.44,45.11],[45.11,49.27],[49.27,53.31],[53.31,57.53],[57.53,61.55],[61.55,65.69],[65.69,69.62],[69.62,0]]],
+  29: ["029&030－Come In, Amy.",17.3,[12.6,17.3],[[17.3,19.85],[19.85,22.49],[22.49,26.83],[26.83,30.53],[30.53,34.92],[34.92,39.69],[39.69,42.81],[42.81,45.85],[45.85,0]],{"2":[39.69,42.81]}],
+  31: ["031&032－Where's Sally",15.84,[5.65,15.84],[[15.84,18.67],[18.67,21.45],[21.45,23.47],[23.47,26.56],[26.56,29.88],[29.88,34.68],[34.68,39.47],[39.47,41.41],[41.41,44.25],[44.25,0]],{"1":[41.41,44.25]}],
+  33: ["033&034－A Fine Day",16.26,[11.42,16.26],[[16.26,19.97],[19.97,27.74],[27.74,31.78],[31.78,35.83],[35.83,39.86],[39.86,45.73],[45.73,54.75],[54.75,59.51],[59.51,0]],{"0":[16.26,19.97]}],
+  35: ["035&036－Our Village",18.97,[11.74,18.97],[[18.97,23.5],[23.5,26.89],[26.89,30.24],[30.24,34.69],[34.69,39.62],[39.62,46.39],[46.39,49.59],[49.59,52.93],[52.93,58.26],[58.26,61.76],[61.76,64.76],[64.76,68.09],[68.09,71.52],[71.52,75.99],[75.99,0]],{"0":[30.24,34.69],"2":[71.52,75.99]}],
+  37: ["037&038－Making a Bookcase",17.45,[12.3,17.45],[[17.45,23.22],[23.22,26.81],[26.81,30.82],[30.82,34.12],[34.12,38.94],[38.94,40.56],[40.56,43.51],[43.51,47.84],[47.84,51.12],[51.12,55.48],[55.48,59.5],[59.5,60.99],[60.99,0]],{"0":[17.45,20.72],"1":[43.51,47.84]}],
+  39: ["039&040－Don't Drop It",18.55,[12.44,18.55],[[18.55,24.02],[24.02,29.15],[29.15,33.63],[33.63,37.39],[37.39,43.03],[43.03,47.32],[47.32,54.7],[54.7,59.47],[59.47,0]],{"4":[54.7,56.74]}],
+  41: ["041&042－Penny's Bag",17.89,[11.88,17.89],[[17.89,20.83],[20.83,23],[23,29.27],[32.14,57.57],[57.57,62.07],[62.07,0]],{"0":[20.83,23]}],
+  43: ["043&044－Hurry Up",18.21,[11.33,18.21],[[18.21,22.14],[22.14,27.3],[27.3,31.01],[31.01,33.61],[33.61,35.39],[35.39,40.99],[40.99,43.56],[43.56,49.73],[49.73,53.56],[53.56,58.79],[58.79,61.23],[61.23,64.1],[64.1,66.22],[66.22,69.13],[69.13,0]]],
+  45: ["045&046－The Boss's Letter",17.66,[11.91,17.66],[[17.66,21.77],[21.77,24.03],[24.03,26.2],[26.2,31.48],[31.48,36.92],[36.92,39.31],[39.31,44.15],[44.15,47.75],[47.75,49.36],[49.36,51.88],[51.88,52.73],[52.73,56.11],[56.11,59.3],[59.3,0]],{"0":[17.66,21.77]}],
+  47: ["047&048－A Cup of Coffee",17.15,[12.16,17.15],[[17.15,20.61],[20.61,23.43],[23.43,26.4],[26.4,30.36],[30.36,33.58],[33.58,36.05],[36.05,39.18],[39.18,48.41],[48.41,51.33],[51.33,53.88],[53.88,56.02],[56.02,0]],{"0":[23.43,26.4],"1":[20.61,23.43],"3":[53.88,56.02]}],
+  49: ["049&050－At the Butcher's",15.71,[11.38,15.71],[[15.71,20.64],[20.64,23.3],[23.3,27.05],[27.05,29.77],[29.77,33.75],[33.75,38.62],[38.62,45],[45,48.27],[48.27,52.96],[52.96,59.88],[59.88,62.23],[62.23,68.64],[68.64,0]],{"0":[23.3,27.05],"1":[33.75,38.62],"3":[72.97,0]}],
+  51: ["051&052－A Pleasant Climate",17.01,[11.85,17.01],[[17.01,19.9],[19.9,22.94],[22.94,27.32],[27.32,30.37],[30.37,34.29],[34.29,45.53],[45.53,49.04],[49.04,58.16],[58.16,62.17],[62.17,73.51],[73.51,77.23],[77.23,0]],{"0":[17.01,19.9],"1":[22.94,27.32]}],
+  53: ["053&054－An Interesting Climate",21.65,[13.61,21.65],[[21.65,24.79],[24.79,27.82],[27.82,31.82],[31.82,37.47],[37.47,52.33],[52.33,56.66],[56.66,70.86],[70.86,0]]],
+  55: ["055&056－The Sawyer Family",16.81,[11.83,16.81],[[16.81,21.94],[21.94,29.97],[29.97,35.11],[35.11,39.21],[39.21,42.07],[42.07,46.82],[46.82,52.11],[52.11,55.86],[55.86,60.79],[60.79,64.2],[64.2,67.95],[67.95,71.49],[71.49,76.23],[76.23,79.17],[79.17,0]],{"3":[60.79,64.2]}],
+  57: ["057&058－An Unusual Day",17.62,[12.25,17.62],[[17.62,20.44],[20.44,31.17],[31.17,33.57],[33.57,44.5],[44.5,47.16],[47.16,54.06],[54.06,61.16],[61.16,63.83],[63.83,74.21],[74.21,79.99],[79.99,82.72],[82.72,88.03],[88.03,92.53],[92.53,0]],{"0":[17.62,20.44]}],
+  59: ["059&060－Is That All",16.33,[11.77,16.33],[[16.33,20.25],[20.25,25.21],[25.21,28.55],[28.55,31.84],[31.84,34.41],[34.41,44.17],[44.17,46.44],[46.44,49.87],[49.87,53.06],[53.06,58.21],[58.21,63.08],[63.08,64.94],[64.94,66.57],[66.57,69.29],[69.29,71.55],[71.55,0]],{"0":[20.25,25.21],"1":[38.34,41.66],"2":[69.29,71.55]}],
+  61: ["061&062－A Bad Cold",16.55,[11.15,16.55],[[16.55,18.36],[18.36,20.69],[20.69,23.14],[23.14,25.84],[25.84,27.86],[27.86,31.05],[31.05,34.12],[34.12,38.75],[38.75,45.78],[45.78,53.63],[53.63,57.22],[57.22,65.81],[65.81,69.35],[69.35,72.36],[72.36,0]],{"0":[20.69,23.14]}],
+  63: ["063&064－Thank You, Doctor.",19.22,[12.69,19.22],[[19.22,21.58],[21.58,25.01],[25.01,29.28],[29.28,34.17],[34.17,48.32],[48.32,58.11],[58.11,62.09],[62.09,64.06],[64.06,67.06],[67.06,83.49],[83.49,87.35],[87.35,0]],{"1":[31.35,34.17]}],
+  65: ["065&066－Not a Baby",17.67,[11.58,17.67],[[17.67,22.63],[22.63,27.15],[27.15,34.87],[34.87,39.41],[39.41,44.48],[44.48,47.61],[47.61,61.08],[61.08,64.45],[64.45,73.57],[73.57,75.82],[75.82,77.81],[77.81,84.39],[84.39,0]],{"2":[81.52,84.39]}],
+  67: ["067&068－The Weekend",17.79,[10.87,17.79],[null,[17.79,21.9],[21.9,27.41],[27.41,37.18],[37.18,41.17],[41.17,45.77],[45.77,59.58],[59.58,73.43],[73.43,0]],{"2":[55.93,59.58],"4":[78.99,0]}],
+  69: ["069&070－The Car Race",19.15,[12.1,19.15],[[19.15,25.36],[25.36,32.2],[32.2,36.03],[36.03,40.28],[40.28,45.61],[45.61,49.48],[49.48,53.98],[53.98,58.25],[58.25,71.87],[71.87,75.69],[75.69,79.44],[79.44,83.53],[83.53,89.07],[89.07,97.31],[97.31,0]]],
+  71: ["071&072－He's Awful",19.64,[11.82,19.64],[[19.64,24.07],[24.07,37.22],[37.22,50.14],[50.14,53.8],[53.8,62.36],[62.36,75.67],[75.67,79.83],[79.83,86.41],[86.41,89.67],[89.67,99.44],[99.44,102.1],[102.1,0]]],
+  73: ["073&074－The Way to King Street",18.73,[12.47,18.73],[[18.73,23.59],[23.59,30.47],[30.47,36.34],[36.34,41.82],[41.82,51.12],[51.12,54.68],[54.68,58.53],[58.53,61.16],[61.16,64.17],[64.17,71.87],[71.87,76.8],[76.8,81.54],[81.54,85.08],[85.08,0]]],
+  75: ["075&076－Uncomfortable Shoes",18.01,[12.38,18.01],[[18.01,22.08],[22.08,23.8],[23.8,25.86],[25.86,27.3],[27.3,28.91],[28.91,32.85],[32.85,37.52],[37.52,39.94],[39.94,44.36],[44.36,51.82],[51.82,55.52],[55.52,69.1],[69.1,73.09],[73.09,76.46],[76.46,0]],{"1":[30.29,32.85]}],
+  77: ["077&078－Terrible Toothache",21.17,[12.14,21.17],[null,[21.17,24.97],[24.97,31.23],[31.23,34.6],[34.6,36.61],[36.61,38.7],[38.7,50.9],[50.9,57.5],[57.5,62.82],[62.82,71.24],[71.24,77.66],[77.66,86.24],[86.24,0]]],
+  79: ["079&080－Carol's Shopping List",17.91,[12.24,17.91],[[17.91,21.73],[21.73,26.48],[26.48,29.57],[29.57,33.62],[33.62,46.59],[46.59,49.38],[49.38,61.5],[61.5,73.34],[73.34,77.3],[77.3,83.54],[83.54,87.03],[87.03,89.55],[89.55,0]],{"2":[68.23,73.34]}],
+  81: ["081&082－Roast Beef and Potatoes",17.01,[12.41,17.01],[[17.01,20.33],[20.33,24.6],[24.6,26.78],[26.78,28.28],[28.28,30.15],[30.15,32.84],[32.84,36.59],[36.59,39.06],[39.06,41.7],[41.7,44.18],[44.18,47.84],[47.84,54.8],[54.8,61.3],[61.3,63.42],[63.42,67.49],[67.49,68.71],[68.71,71.05],[71.05,0]],{"1":[22.39,24.6]}],
+  83: ["083&084－Going on Holiday",19,[12.15,19],[[19,23.06],[23.06,30.98],[30.98,39.98],[39.98,42.93],[42.93,49.96],[49.96,57.12],[57.12,74.33],[74.33,77.49],[77.49,81.58],[81.58,88.1],[88.1,90.22],[90.22,0]],{"1":[33.18,35.97],"2":[57.12,60.33]}],
+  85: ["085&086－Paris in the Spring.",18.63,[11.75,18.63],[[18.63,20.18],[20.18,22.2],[22.2,25.21],[25.21,27.51],[27.51,29.14],[29.14,31.66],[31.66,43.43],[43.43,46.81],[46.81,52],[52,57.35],[57.35,60.46],[60.46,67.89],[67.89,0]],{"1":[27.51,29.14],"4":[67.89,0]}],
+  87: ["087&088－A Car Crash",17.39,[11.39,17.39],[[17.39,20.12],[20.12,25.57],[25.57,32.18],[32.18,35.4],[35.4,39.11],[39.11,42.95],[42.95,46.27],[46.27,55.76],[55.76,58.75],[58.75,62.54],[62.54,65.23],[65.23,73.54],[73.54,0]],{"1":[58.75,62.54]}],
+  89: ["089&090－For Sale",16.25,[11.2,16.25],[[16.25,22.74],[22.74,24.53],[24.53,27.99],[27.99,31.65],[31.65,34.87],[34.87,38.28],[38.28,42.71],[42.71,48.13],[48.13,51.82],[51.82,60.22],[60.22,63.85],[63.85,68.35],[68.35,70.89],[70.89,73.9],[73.9,83.76],[83.76,0]],{"2":[70.89,73.9],"4":[80.43,83.76]}],
+  91: ["091&092－Poor Ian",17.55,[12.13,17.55],[[17.55,21.25],[21.25,26.92],[26.92,31.45],[31.45,39.82],[39.82,44.12],[44.12,54.57],[54.57,62.21],[62.21,67.54],[67.54,74.22],[74.22,79.71],[79.71,83.09],[83.09,87.83],[87.83,94.49],[94.49,0]],{"0":[31.45,33.81],"1":[54.57,58.17],"2":[83.09,87.83]}],
+  93: ["093&094－Our New Neighbour",17.19,[11.98,17.19],[[17.19,21.64],[21.64,24.16],[24.16,28.29],[28.29,33.19],[33.19,38.62],[38.62,42.31],[42.31,46.58],[46.58,52.15],[52.15,63.42],[63.42,67.2],[67.2,70.52],[70.52,0]]],
+  95: ["095&096－Tickets, Please.",19.39,[12.47,19.39],[[19.39,27.22],[27.22,31.52],[31.52,33.4],[33.4,38.23],[38.23,42.16],[42.16,44.95],[44.95,48.56],[48.56,52.53],[52.53,60.69],[60.69,65.8],[65.8,68.23],[68.23,72.91],[72.91,75.7],[75.7,80.19],[80.19,86.16],[86.16,88.77],[88.77,0]],{"3":[88.77,0]}],
+  97: ["097&098－A Small Blue Case",18.4,[12.79,18.4],[[18.4,24.39],[24.39,27.81],[27.81,40.41],[40.41,43.14],[43.14,45.83],[45.83,51.51],[51.51,53.98],[53.98,57.5],[57.5,62.64],[62.64,69.99],[69.99,73.69],[73.69,75.52],[75.52,76.89],[76.89,78.11],[78.11,80.09],[80.09,0]],{"2":[40.41,43.14],"4":[76.89,78.11]}],
+  99: ["099&100－Ow",15.56,[10.49,15.56],[[15.56,17.05],[17.05,20.06],[20.06,23.62],[23.62,26.46],[26.46,32.54],[32.54,41.51],[41.51,48.04],[48.04,56.97],[56.97,0]],{"1":[32.54,35.29],"2":[37.45,38.53],"3":[38.53,41.51],"4":[56.97,61.83]}],
+  101: ["101&102－A Card From Jimmy",23.61,[12.94,23.61],[[23.61,28.94],[28.94,37.16],[37.16,38.97],[38.97,56.34],[56.34,58.18],[58.18,65.82],[65.82,69.36],[69.36,76.64],[76.64,84.2],[84.2,95.71],[95.71,102.43],[102.43,0]],{"1":[58.18,65.82],"3":[92.6,95.71],"4":[97.91,102.43]}],
+  103: ["103&104－The French Test",17.91,[12.82,17.91],[[17.91,20.8],[20.8,33.99],[33.99,42.79],[42.79,60.29],[60.29,63.85],[63.85,70.13],[70.13,82.53],[82.53,84.11],[84.11,0]],{"0":[22.56,27.28]}],
+  105: ["105&106－Full of Mistakes",18.33,[13.49,18.33],[[18.33,23.41],[23.41,27.38],[27.38,37.22],[37.22,40.65],[40.65,49.61],[49.61,60.83],[60.83,74.89],[74.89,80.43],[80.43,83.78],[83.78,85.48],[85.48,0]],{"0":[23.41,27.38]}],
+  107: ["107&108－It's Too Small.",19.27,[13.35,19.27],[[19.27,23.43],[23.43,33.33],[33.33,47.67],[47.67,49.82],[49.82,62.59],[62.59,74.77],[74.77,87.34],[87.34,0]]],
+  109: ["109&110－A Good Idea",16.97,[11.67,16.97],[[16.97,21.76],[21.76,26.07],[26.07,30.94],[30.94,34.43],[34.43,40.68],[40.68,52.03],[52.03,55.25],[55.25,58.05],[58.05,61.4],[61.4,67.5],[67.5,74.67],[74.67,78.18],[78.18,80.5],[80.5,83.23],[83.23,90.32],[90.32,0]],{"0":[40.68,43.63],"2":[78.18,80.5]}],
+  111: ["111&112－The Most Expensive Model",23.63,[13.9,23.63],[[23.63,30.53],[30.53,38.79],[38.79,45.99],[45.99,59.95],[59.95,69.36],[69.36,73.12],[73.12,84.54],[84.54,87.69],[87.69,105.28],[105.28,0]]],
+  113: ["113&114－Small Change",17.39,[11.98,17.39],[[17.39,19.07],[19.07,21.54],[21.54,31.97],[31.97,34.53],[36.51,40.19],[40.19,51.8],[51.8,62.94],[62.94,76.36],[76.36,0]],{"0":[17.39,19.07],"2":[31.97,34.53],"3":[44.96,48.01],"4":[60.13,62.94],"6":[82.96,0]}],
+  115: ["115&116－Knock, Knock",18.07,[12.74,18.07],[[18.07,21.56],[21.56,30.9],[30.9,40.7],[40.7,43.71],[43.71,45.78],[45.78,49.22],[49.22,53.22],[53.22,57.31],[57.31,64.91],[64.91,68.73],[68.73,74.58],[74.58,81.04],[81.04,82.67],[82.67,0]],{"0":[18.07,21.56],"2":[75.72,77.87]}],
+  117: ["117&118－Tommy's Breakfast",21.27,[13.44,21.27],[[21.27,31.54],[31.54,34.96],[34.96,41.1],[41.1,52.56],[52.56,57.16],[57.16,63.56],[63.56,69.9],[69.9,80.36],[80.36,84],[84,0]],{"3":[63.56,69.9]}],
+  119: ["119&120－A True Story",18.34,[12.05,18.34],[[18.34,21.62],[21.62,25.5],[25.5,30.72],[30.72,41.06],[41.06,47.68],[47.68,54.53],[54.53,65.8],[65.8,74.22],[74.22,80.22],[80.22,86.29],[86.29,90.04],[90.04,99.52],[99.52,0]],{"3":[104.4,0]}],
+  121: ["121&122－The Man in a Hat",20.48,[12.92,20.48],[[20.48,30.67],[30.67,33.51],[33.51,37.82],[37.82,41.15],[41.15,44.96],[44.96,54.75],[54.75,62.54],[62.54,65.92],[65.92,68.15],[68.15,70.91],[70.91,72.71],[72.71,77.1],[77.1,0]],{"1":[33.51,37.82],"2":[57.5,62.54]}],
+  123: ["123&124－A Trip to Australia",17.83,[12.94,17.83],[[17.83,26.64],[26.64,29.24],[29.24,35.04],[35.04,39.49],[39.49,42.39],[42.39,45.01],[45.01,47.12],[47.12,51.58],[51.58,57.44],[57.44,58.9],[58.9,60.64],[60.64,61.74],[61.74,64.17],[64.17,66.73],[66.73,73.5],[73.5,76.16],[76.16,0]],{"1":[35.04,39.49]}],
+  125: ["125&126－Tea for Two",16.47,[11.22,16.47],[[16.47,20.97],[20.97,25.78],[25.78,29.52],[29.52,35.41],[35.41,38],[38,47.52],[47.52,52.7],[52.7,57.48],[57.48,61.35],[61.35,68.8],[68.8,0]],{"1":[35.41,38]}],
+  127: ["127&128－A Famous Actress",20.6,[12.14,20.6],[[20.6,25.13],[25.13,33.29],[33.29,38.3],[38.3,42.79],[42.79,57.46],[57.46,63.89],[63.89,67.51],[67.51,79.16],[79.16,82.52],[82.52,88.89],[88.89,93.41],[93.41,0]],{"1":[35.36,38.3],"3":[93.41,96.34]}],
+  129: ["129&130－Seventy Miles an Hour",19.23,[12.34,19.23],[[19.23,27.91],[27.91,38.88],[38.88,41.85],[41.85,46.37],[46.37,49.77],[49.77,56.01],[56.01,63.46],[63.46,67.8],[67.8,71.75],[71.75,78.44],[78.44,83.39],[83.39,87.45],[87.45,91.79],[91.79,0]],{"3":[41.85,46.37]}],
+  131: ["131&132－Don't be So Sure",19.7,[13.03,19.7],[[19.7,25.84],[25.84,41.88],[41.88,46.03],[46.03,49.34],[49.34,51.76],[51.76,57.18],[57.18,60.28],[60.28,0]],{"0":[25.84,28.6],"2":[62.35,65.11]}],
+  133: ["133&134－Sensational News",20.87,[12.61,20.87],[[20.87,25.34],[25.34,28.1],[28.1,30.85],[30.85,46.46],[52.8,102.05],[102.05,0]],{"2":[102.05,0]}],
+  135: ["135&136－The Latest Report",18.83,[12.23,18.83],[[18.83,23.1],[23.1,36.64],[36.64,39.99],[39.99,53],[53,101.87],[101.87,107.48],[107.48,0]]],
+  137: ["137&138－A Pleasant Dream",18.93,[11.66,18.93],[[18.93,23.55],[23.55,30.57],[30.57,41.72],[41.72,48.11],[48.11,54.83],[54.83,75.85],[75.85,85.3],[85.3,92.33],[92.33,0]]],
+  139: ["139&140－Is That You, John",20.29,[12.53,20.29],[[20.29,22.7],[22.7,24.8],[24.8,29.32],[29.32,33.23],[33.23,66.16],[66.16,70.67],[70.67,74.43],[74.43,77.22],[77.22,82.34],[82.34,84.34],[84.34,90.13],[90.13,0]],{"0":[20.29,24.8],"2":[36.12,41.48],"3":[54.72,58.11]}],
+  141: ["141&142－Sally's First Train Ride",17.91,[13.15,17.91],[[17.91,26.47],[26.47,30.67],[30.67,39.52],[39.52,48.09],[48.09,68.69],[68.69,76.2],[76.2,87.12],[87.12,97.49],[97.49,103.31],[103.31,109.49],[109.49,0]]],
+  143: ["143&144－A Walk Through the Woods",19.84,[12.86,19.84],[[19.84,28],[28,32.06],[32.06,42.5],[42.5,49.55],[49.55,58.99],[58.99,65.51],[65.51,70.74],[70.74,78.12],[78.12,94.49],[94.49,0]],{"1":[65.51,70.74]}],
+}
+
+function nceAudioTrack(lessonId) {
+  const entry = NCE_AUDIO_TRACKS[Number(lessonId)]
+  if (!Array.isArray(entry)) return null
+  const [filename, bodyStart, question, lines, notes] = entry
+  const slug = encodeURIComponent(filename)
+  return {
+    id: Number(lessonId),
+    filename,
+    mp3Url: `${NCE_AUDIO_SOURCE.origin}/${NCE_AUDIO_SOURCE.book}/${slug}.mp3`,
+    pageUrl: `${NCE_AUDIO_SOURCE.origin}/lesson.html#${NCE_AUDIO_SOURCE.book}/${slug}`,
+    bodyStart,
+    question,
+    lines,
+    notes: notes !== undefined && notes !== null ? notes : {},
+  }
+}
+
+  // ---------------------------------------------------------------------
   // generated/14-bilibili.js
   // ---------------------------------------------------------------------
 // ---------------------------------------------------------------------------
@@ -4449,6 +5118,504 @@ function useMistakeCount() {
   }, [])
   return count
 }
+
+  // ---------------------------------------------------------------------
+  // 16-audio-player.js
+  // ---------------------------------------------------------------------
+// Layer: 16 audio player — depends on: 00-platform, 02-persistence (`readPrefs`), 04-tts (`playText`/`stopSpeech`/`registerAudioStopper`),
+// 07-ui (`Icon`/`Btn`/`Badge`), 13-nce-audio (`nceAudioTrack`).
+// Native HTML5 MP3 playback for New Concept English Book 1 original human recordings
+// (sourced from https://nce.hoothin.com), with sentence-level cue seeking, live line
+// tracking, speed control, and automatic fallback to TTS when offline or unavailable.
+
+const NCE_AUDIO_RATES = [0.75, 1, 1.25]
+/** Tiny pre-roll / early-stop margins so sentence clips never clip consonants or bleed into the next speaker. */
+const AUDIO_CLIP_LEAD = 0.05
+const AUDIO_CLIP_TAIL = 0.04
+
+const lessonAudioState = {
+  lessonId: 0,
+  playing: false,
+  loading: false,
+  mode: '',
+  lineIndex: -1,
+  currentTime: 0,
+  duration: 0,
+  rate: 1,
+  error: '',
+}
+const lessonAudioListeners = new Set()
+let lessonAudioEl = null
+let lessonAudioSrc = ''
+let lessonAudioRun = 0
+let lessonAudioTick = 0
+let lessonAudioResolve = null
+let lessonAudioClipEnd = 0
+
+function emitLessonAudio() {
+  const snapshot = { ...lessonAudioState }
+  for (const listener of lessonAudioListeners) {
+    try {
+      listener(snapshot)
+    } catch {
+      // Keep the other subscribers alive.
+    }
+  }
+}
+
+function patchLessonAudio(patch) {
+  Object.assign(lessonAudioState, patch)
+  emitLessonAudio()
+}
+
+function clearAudioTick() {
+  if (lessonAudioTick !== 0) {
+    clearInterval(lessonAudioTick)
+    lessonAudioTick = 0
+  }
+}
+
+function resolveLessonAudio(outcome) {
+  const done = lessonAudioResolve
+  lessonAudioResolve = null
+  if (typeof done === 'function') done(outcome)
+}
+
+/** Map a timestamp on `track` to the dialogue line index currently being spoken (`-1` if in intro/question). */
+function lineIndexAtTime(track, seconds) {
+  if (track === null || !Array.isArray(track.lines)) return -1
+  let found = -1
+  for (let index = 0; index < track.lines.length; index += 1) {
+    const range = track.lines[index]
+    if (!Array.isArray(range)) continue
+    const [start, end] = range
+    if (seconds + 0.04 >= start && (end === 0 || seconds < end - 0.02)) {
+      found = index
+      break
+    }
+  }
+  return found
+}
+
+function formatAudioTime(seconds) {
+  const total = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0
+  const mm = String(Math.floor(total / 60)).padStart(2, '0')
+  const ss = String(total % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
+function nceAudioEnabled(lessonId) {
+  return readPrefs().useOriginalAudio !== false && nceAudioTrack(lessonId) !== null
+}
+
+function stopLessonAudio() {
+  lessonAudioRun += 1
+  lessonAudioClipEnd = 0
+  clearAudioTick()
+  if (lessonAudioEl !== null) {
+    try {
+      lessonAudioEl.pause()
+    } catch {
+      // Best effort.
+    }
+  }
+  resolveLessonAudio('stopped')
+  if (lessonAudioState.playing || lessonAudioState.loading) {
+    patchLessonAudio({ playing: false, loading: false, mode: '', lineIndex: -1 })
+  }
+}
+
+registerAudioStopper(stopLessonAudio)
+
+function ensureLessonAudioEl() {
+  if (lessonAudioEl !== null) return lessonAudioEl
+  if (typeof Audio === 'undefined') return null
+  const el = new Audio()
+  el.preload = 'metadata'
+  el.addEventListener('loadedmetadata', () => {
+    if (Number.isFinite(el.duration) && el.duration > 0) {
+      patchLessonAudio({ duration: el.duration })
+    }
+  })
+  el.addEventListener('ended', () => {
+    clearAudioTick()
+    lessonAudioClipEnd = 0
+    patchLessonAudio({
+      playing: false,
+      loading: false,
+      mode: '',
+      lineIndex: -1,
+      currentTime: Number.isFinite(el.duration) ? el.duration : lessonAudioState.currentTime,
+    })
+    resolveLessonAudio('ended')
+  })
+  el.addEventListener('pause', () => {
+    if (el.paused && lessonAudioState.playing && lessonAudioResolve !== null) {
+      clearAudioTick()
+      patchLessonAudio({ playing: false, loading: false })
+      resolveLessonAudio('stopped')
+    }
+  })
+  lessonAudioEl = el
+  return el
+}
+
+function waitAudioMetadata(el, run) {
+  if (el.readyState >= 1) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      el.removeEventListener('loadedmetadata', onReady)
+      el.removeEventListener('canplay', onReady)
+      el.removeEventListener('error', onFail)
+      resolve(ok && lessonAudioRun === run)
+    }
+    const onReady = () => finish(true)
+    const onFail = () => finish(false)
+    const timer = setTimeout(() => finish(false), 12_000)
+    el.addEventListener('loadedmetadata', onReady)
+    el.addEventListener('canplay', onReady)
+    el.addEventListener('error', onFail)
+  })
+}
+
+/**
+ * Play a full lesson or a timed `[start, end]` clip from the official MP3.
+ * Resolves `'ended' | 'stopped' | 'fallback'`. If the MP3 cannot load (offline
+ * or blocked), automatically falls back to `playText(fallbackText)` when given.
+ */
+async function playLessonClip(lessonId, options) {
+  const track = nceAudioTrack(lessonId)
+  const fallbackText = String(options?.fallbackText ?? '').trim()
+  const fallback = async () => {
+    if (fallbackText !== '') await playText(fallbackText, options?.fallbackRate ? { rate: options.fallbackRate } : undefined)
+    return 'fallback'
+  }
+  if (track === null) return fallback()
+  const el = ensureLessonAudioEl()
+  if (el === null) return fallback()
+
+  stopSpeech({ keepExternal: true })
+  stopLessonAudio()
+
+  lessonAudioRun += 1
+  const run = lessonAudioRun
+  const mode = String(options?.mode ?? 'full')
+  const rate = Number.isFinite(Number(options?.playbackRate)) && Number(options.playbackRate) > 0
+    ? clamp(Number(options.playbackRate), 0.5, 2)
+    : lessonAudioState.rate
+  const startRaw = Number(options?.start)
+  const start = Number.isFinite(startRaw) && startRaw > 0
+    ? (mode === 'line' || mode === 'question' ? Math.max(0, startRaw - AUDIO_CLIP_LEAD) : startRaw)
+    : 0
+  const endRaw = Number(options?.end)
+  const clipEnd = Number.isFinite(endRaw) && endRaw > start
+    ? Math.max(start + 0.15, endRaw - AUDIO_CLIP_TAIL)
+    : 0
+  const fixedLine = Number.isInteger(options?.lineIndex) ? options.lineIndex : -1
+
+  lessonAudioClipEnd = clipEnd
+  const sameTrack = lessonAudioSrc === track.mp3Url
+  patchLessonAudio({
+    lessonId: track.id,
+    playing: false,
+    loading: true,
+    mode,
+    lineIndex: fixedLine,
+    currentTime: start,
+    duration: sameTrack && Number.isFinite(el.duration) ? el.duration : 0,
+    error: '',
+  })
+
+  if (!sameTrack) {
+    lessonAudioSrc = track.mp3Url
+    el.src = track.mp3Url
+    el.load()
+  }
+
+  const ready = await waitAudioMetadata(el, run)
+  if (lessonAudioRun !== run) return 'stopped'
+  if (!ready) {
+    lessonAudioSrc = ''
+    patchLessonAudio({ playing: false, loading: false, mode: '', lineIndex: -1, error: '原声音频加载失败，已回退 TTS 朗读' })
+    return fallback()
+  }
+
+  try {
+    el.playbackRate = rate
+    if (Math.abs((el.currentTime || 0) - start) > 0.08) el.currentTime = start
+  } catch {
+    // Some browsers disallow seeking before play; retry after play if needed.
+  }
+
+  return new Promise((resolve) => {
+    lessonAudioResolve = resolve
+    const syncTick = () => {
+      if (lessonAudioRun !== run) {
+        clearAudioTick()
+        return
+      }
+      const now = el.currentTime || 0
+      if (lessonAudioClipEnd > 0 && now >= lessonAudioClipEnd) {
+        clearAudioTick()
+        lessonAudioClipEnd = 0
+        try {
+          el.pause()
+        } catch {
+          // Best effort.
+        }
+        patchLessonAudio({ playing: false, loading: false, mode: '', lineIndex: -1, currentTime: now })
+        resolveLessonAudio('ended')
+        return
+      }
+      const nextLine = mode === 'line' ? fixedLine : (mode === 'full' || mode === 'body' ? lineIndexAtTime(track, now) : -1)
+      patchLessonAudio({
+        playing: !el.paused,
+        loading: false,
+        currentTime: now,
+        duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : lessonAudioState.duration,
+        lineIndex: nextLine,
+      })
+    }
+
+    el.play()
+      .then(() => {
+        if (lessonAudioRun !== run) {
+          try {
+            el.pause()
+          } catch {
+            // Best effort.
+          }
+          resolveLessonAudio('stopped')
+          return
+        }
+        patchLessonAudio({
+          playing: true,
+          loading: false,
+          duration: Number.isFinite(el.duration) && el.duration > 0 ? el.duration : lessonAudioState.duration,
+          lineIndex: mode === 'line' ? fixedLine : lineIndexAtTime(track, el.currentTime || start),
+        })
+        clearAudioTick()
+        lessonAudioTick = setInterval(syncTick, 45)
+      })
+      .catch(() => {
+        if (lessonAudioRun !== run) {
+          resolveLessonAudio('stopped')
+          return
+        }
+        clearAudioTick()
+        lessonAudioClipEnd = 0
+        patchLessonAudio({ playing: false, loading: false, mode: '', lineIndex: -1, error: '原声音频播放受阻，已回退 TTS 朗读' })
+        resolveLessonAudio('fallback')
+        if (fallbackText !== '') playText(fallbackText, options?.fallbackRate ? { rate: options.fallbackRate } : undefined)
+      })
+  })
+}
+
+/** Play one dialogue line via original MP3 when enabled & aligned, else TTS. */
+async function playLessonLine(lessonId, lineIndex, fallbackText, options) {
+  const text = String(fallbackText ?? '').trim()
+  const track = nceAudioEnabled(lessonId) ? nceAudioTrack(lessonId) : null
+  const range = track !== null && Number.isInteger(lineIndex) ? track.lines[lineIndex] : null
+  if (Array.isArray(range)) {
+    if (options?.toggle === true && lessonAudioState.playing && lessonAudioState.lessonId === track.id && lessonAudioState.mode === 'line' && lessonAudioState.lineIndex === lineIndex) {
+      stopLessonAudio()
+      return 'stopped'
+    }
+    return playLessonClip(track.id, {
+      mode: 'line',
+      lineIndex,
+      start: range[0],
+      end: range[1],
+      playbackRate: options?.playbackRate,
+      fallbackText: text,
+      fallbackRate: options?.fallbackRate,
+    })
+  }
+  if (text !== '') {
+    await playText(text, options?.fallbackRate ? { rate: options.fallbackRate } : undefined)
+  }
+  return 'fallback'
+}
+
+/** Play the lesson's comprehension question via original MP3 when enabled & aligned, else TTS. */
+async function playLessonQuestion(lessonId, fallbackText) {
+  const text = String(fallbackText ?? '').trim()
+  const track = nceAudioEnabled(lessonId) ? nceAudioTrack(lessonId) : null
+  if (track !== null && Array.isArray(track.question)) {
+    if (lessonAudioState.playing && lessonAudioState.lessonId === track.id && lessonAudioState.mode === 'question') {
+      stopLessonAudio()
+      return 'stopped'
+    }
+    return playLessonClip(track.id, {
+      mode: 'question',
+      start: track.question[0],
+      end: track.question[1],
+      fallbackText: text,
+    })
+  }
+  if (text !== '') await playText(text)
+  return 'fallback'
+}
+
+/** Play a grammar textNote via original MP3 when aligned to this lesson's recording, else TTS. */
+async function playLessonNote(lessonId, noteIndex, fallbackText) {
+  const text = String(fallbackText ?? '').trim()
+  const track = nceAudioEnabled(lessonId) ? nceAudioTrack(lessonId) : null
+  const range = track !== null && Number.isInteger(noteIndex) ? track.notes?.[noteIndex] : null
+  if (Array.isArray(range)) {
+    if (lessonAudioState.playing && lessonAudioState.lessonId === track.id && lessonAudioState.mode === `note:${noteIndex}`) {
+      stopLessonAudio()
+      return 'stopped'
+    }
+    return playLessonClip(track.id, {
+      mode: `note:${noteIndex}`,
+      start: range[0],
+      end: range[1],
+      fallbackText: text,
+    })
+  }
+  if (text !== '') await playText(text)
+  return 'fallback'
+}
+
+function toggleLessonFullAudio(lessonId) {
+  const track = nceAudioTrack(lessonId)
+  if (track === null) return
+  if (lessonAudioState.lessonId === track.id && lessonAudioState.playing && lessonAudioState.mode === 'full') {
+    stopLessonAudio()
+    return
+  }
+  const resumeAt = lessonAudioState.lessonId === track.id
+    && lessonAudioState.currentTime > 0
+    && (lessonAudioState.duration <= 0 || lessonAudioState.currentTime < lessonAudioState.duration - 0.5)
+    ? lessonAudioState.currentTime
+    : 0
+  playLessonClip(track.id, { mode: 'full', start: resumeAt, end: 0 })
+}
+
+function seekLessonAudio(lessonId, seconds) {
+  const track = nceAudioTrack(lessonId)
+  if (track === null) return
+  const target = Math.max(0, Number(seconds) || 0)
+  if (lessonAudioEl !== null && lessonAudioSrc === track.mp3Url && lessonAudioState.playing) {
+    try {
+      lessonAudioEl.currentTime = target
+      patchLessonAudio({ currentTime: target, lineIndex: lineIndexAtTime(track, target) })
+      return
+    } catch {
+      // Fall through to restarting at target.
+    }
+  }
+  playLessonClip(track.id, { mode: 'full', start: target, end: 0 })
+}
+
+function cycleLessonAudioRate() {
+  const idx = NCE_AUDIO_RATES.indexOf(lessonAudioState.rate)
+  const next = NCE_AUDIO_RATES[(idx + 1) % NCE_AUDIO_RATES.length]
+  if (lessonAudioEl !== null) {
+    try {
+      lessonAudioEl.playbackRate = next
+    } catch {
+      // Best effort.
+    }
+  }
+  patchLessonAudio({ rate: next })
+}
+
+function useLessonAudio() {
+  const [snapshot, setSnapshot] = useState(() => ({ ...lessonAudioState }))
+  useEffect(() => {
+    lessonAudioListeners.add(setSnapshot)
+    return () => {
+      lessonAudioListeners.delete(setSnapshot)
+    }
+  }, [])
+  return snapshot
+}
+
+/** Compact original-recording player bar shown above odd lessons' dialogue text. */
+function LessonAudioBar(props) {
+  const lessonId = Number(props.lessonId)
+  const track = nceAudioTrack(lessonId)
+  const audio = useLessonAudio()
+  if (track === null) return null
+
+  const active = audio.lessonId === lessonId
+  const playing = active && audio.playing
+  const loading = active && audio.loading
+  const current = active ? audio.currentTime : 0
+  const duration = active && audio.duration > 0 ? audio.duration : 0
+  const error = active ? audio.error : ''
+
+  return h('div', { className: 'nce-audio-bar nce-card' },
+    h('button', {
+      type: 'button',
+      className: cx('nce-audio-play', playing && 'is-playing'),
+      title: playing ? '暂停原声' : '播放整课原声录音',
+      'aria-label': playing ? '暂停原声' : '播放整课原声录音',
+      onClick: () => toggleLessonFullAudio(lessonId),
+    }, Icon(playing ? 'pause' : 'play', 14)),
+    h('div', { className: 'nce-audio-main' },
+      h('div', { className: 'nce-audio-top' },
+        h(Badge, { tone: 'brand' }, '原声录音'),
+        h('span', { className: 'nce-audio-time nce-mono' },
+          loading ? '加载中…' : `${formatAudioTime(current)}${duration > 0 ? ` / ${formatAudioTime(duration)}` : ''}`),
+        h('span', { className: 'nce-audio-tip' }, '点下方任意句子即可单句点读')),
+      h('input', {
+        type: 'range',
+        className: 'nce-audio-range',
+        min: 0,
+        max: duration > 0 ? Math.ceil(duration * 10) / 10 : 100,
+        step: 0.1,
+        value: duration > 0 ? clamp(current, 0, duration) : 0,
+        disabled: duration <= 0,
+        'aria-label': '课文原声进度',
+        onChange: (event) => seekLessonAudio(lessonId, Number(event.target.value)),
+      }),
+      error !== '' ? h('div', { className: 'nce-audio-error' }, error) : null),
+    h('div', { className: 'nce-audio-actions' },
+      h(Btn, {
+        kind: 'ghost',
+        size: 'sm',
+        title: '切换原声倍速',
+        onClick: cycleLessonAudioRate,
+      }, `${audio.rate}x`),
+      h('a', {
+        className: 'nce-btn nce-btn-quiet nce-btn-sm is-icon',
+        href: track.pageUrl,
+        target: '_blank',
+        rel: 'noreferrer',
+        title: '在 nce.hoothin.com 打开本课音频页',
+      }, Icon('external', 13))))
+}
+
+addCss(`
+  .nce-audio-bar {
+    display: flex; align-items: center; gap: 12px; padding: 10px 14px;
+  }
+  .nce-audio-play {
+    flex: none; width: 34px; height: 34px; border-radius: 50%; border: 0; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--dsw-alias-brand-primary, #4c8dff); color: var(--dsw-alias-bg-base, #fff);
+    transition: transform .14s ease, filter .14s ease;
+  }
+  .nce-audio-play:hover { filter: brightness(1.06); transform: scale(1.03); }
+  .nce-audio-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  .nce-audio-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .nce-audio-time { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); font-variant-numeric: tabular-nums; }
+  .nce-audio-tip { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); opacity: .82; }
+  .nce-audio-range {
+    width: 100%; height: 4px; margin: 0; cursor: pointer;
+    accent-color: var(--dsw-alias-brand-primary, #4c8dff);
+  }
+  .nce-audio-range:disabled { cursor: default; opacity: .45; }
+  .nce-audio-error { font-size: 11px; color: var(--dsw-alias-state-warn-primary, #d9a13b); }
+  .nce-audio-actions { flex: none; display: flex; align-items: center; gap: 4px; }
+`)
 
   // ---------------------------------------------------------------------
   // 30-paper-ui.js
@@ -5339,7 +6506,7 @@ function LessonExerciseTab(props) {
       const collected = []
       for (let start = 0; start < targets.length; start += batchSize) {
         const batch = targets.slice(start, start + batchSize)
-        const result = await api('paper/grade', { lessonId, items: batch })
+        const result = await api('paper/grade', { lessonId, items: batch, model: readPrefs().aiModel })
         const rows = Array.isArray(result?.items) ? result.items : []
         if (rows.length === 0) throw new Error('AI 老师没有返回批改结果，请重试')
         collected.push(...rows)
@@ -6164,7 +7331,7 @@ addCss(`
   // 32-lesson-tabs.js
   // ---------------------------------------------------------------------
 // Layer: 32 lesson-tabs — depends on: 00-platform, 01-domain (`LessonArray`), 03-api, 04-tts,
-// 05-data, 06-store (`useNce`), 07-ui (Icon/Btn/Speaker/Badge/Empty/...).
+// 05-data, 06-store (`useNce`), 07-ui (Icon/Btn/Speaker/Badge/Empty/...), 16-audio-player.
 // The single-page lesson sections (视频 / 课文 / 单词 / 语法) and their small helpers.
 // The page shell (header, anchor bar, section layout, exercise area) is 33-lesson-page.js.
 
@@ -6418,14 +7585,16 @@ function LessonVideoSection(props) {
 
 function LessonDialogueLine(props) {
   const line = props.line ?? {}
+  const lessonId = Number(props.lessonId) || 0
   const speaker = String(line.speaker ?? '').trim()
   const en = String(line.en ?? '').trim()
   const zh = String(line.zh ?? '').trim()
+  const isPlaying = props.playing === true
   const speak = () => {
-    if (en !== '') playText(en)
+    if (en !== '') playLessonLine(lessonId, props.index, en, { toggle: true })
   }
   return h('div', {
-    className: cx('nce-lesson-dialogue-row', en !== '' && 'is-clickable'),
+    className: cx('nce-lesson-dialogue-row', en !== '' && 'is-clickable', isPlaying && 'is-playing'),
     role: en !== '' ? 'button' : undefined,
     tabIndex: en !== '' ? 0 : undefined,
     title: en !== '' ? '点击整句朗读' : undefined,
@@ -6448,12 +7617,14 @@ function LessonDialogueLine(props) {
     ? h('span', {
       className: 'nce-lesson-dialogue-sound',
       onClick: (event) => event.stopPropagation(),
-    }, h(Speaker, { text: en }))
+    }, h(Speaker, { text: en, active: isPlaying, onPlay: speak }))
     : null)
 }
 
 function LessonTextSection(props) {
   const lesson = props.lesson
+  const lessonId = Number(lesson?.id) || 0
+  const audio = useLessonAudio()
   const question = lesson.question !== null && typeof lesson.question === 'object' ? lesson.question : {}
   const dialogue = LessonArray(lesson.dialogue)
   const translation = LessonArray(lesson.translation)
@@ -6463,6 +7634,8 @@ function LessonTextSection(props) {
   const missingZh = dialogue.filter((line) => String(line?.zh ?? '').trim() === '').length
   // Lessons whose dialogue has no Chinese yet auto-open the reference translation.
   const [showTranslation, setShowTranslation] = useState(() => translation.length > 0 && missingZh * 2 > dialogue.length)
+  const audioHere = audio.lessonId === lessonId && audio.playing
+  const questionPlaying = audioHere && audio.mode === 'question'
 
   if (questionEn === '' && questionZh === '' && dialogue.length === 0 && translation.length === 0) {
     return h(Empty, {
@@ -6473,11 +7646,18 @@ function LessonTextSection(props) {
   }
 
   return h('div', { className: 'nce-lesson-text' },
+    h(LessonAudioBar, { lessonId }),
     questionEn !== '' || questionZh !== ''
       ? h('section', { className: 'nce-lesson-question nce-card' },
         h('div', { className: 'nce-lesson-question-head' },
           h('span', { className: 'nce-lesson-eyebrow' }, 'Question'),
-          questionEn !== '' ? h(Speaker, { text: questionEn }) : null),
+          questionEn !== ''
+            ? h(Speaker, {
+              text: questionEn,
+              active: questionPlaying,
+              onPlay: () => playLessonQuestion(lessonId, questionEn),
+            })
+            : null),
         questionEn !== '' ? h('p', { className: 'nce-lesson-question-en nce-en' }, questionEn) : null,
         questionZh !== '' ? h('p', { className: 'nce-lesson-question-zh' }, questionZh) : null)
       : null,
@@ -6496,8 +7676,10 @@ function LessonTextSection(props) {
         h('div', { className: 'nce-lesson-dialogue nce-card' },
           dialogue.map((line, index) => h(LessonDialogueLine, {
             key: index,
+            lessonId,
             line,
             index,
+            playing: audioHere && audio.lineIndex === index,
             showSpeakers,
           }))))
       : null,
@@ -6620,6 +7802,8 @@ function LessonNoteBlock(props) {
 
 function LessonGrammarSection(props) {
   const lesson = props.lesson
+  const lessonId = Number(lesson?.id) || 0
+  const audio = useLessonAudio()
   const textNotes = LessonArray(lesson.textNotes)
   const notes = LessonArray(lesson.notes)
 
@@ -6640,12 +7824,17 @@ function LessonGrammarSection(props) {
         textNotes.map((note, index) => {
           const en = String(note?.en ?? '').trim()
           const zh = String(note?.zh ?? '').trim()
+          const notePlaying = lessonId > 0 && audio.lessonId === lessonId && audio.playing && audio.mode === `note:${index}`
           return h('li', { key: index, className: 'nce-lesson-textnote' },
             h('span', { className: 'nce-lesson-textnote-num' }, String(note?.num ?? index + 1)),
             h('div', { className: 'nce-lesson-textnote-body' },
               en !== '' ? h('div', { className: 'nce-lesson-textnote-en' },
                 h('span', { className: 'nce-en' }, en),
-                h(Speaker, { text: en })) : null,
+                h(Speaker, {
+                  text: en,
+                  active: notePlaying,
+                  onPlay: () => playLessonNote(lessonId, index, en),
+                })) : null,
               zh !== '' ? h('p', { className: 'nce-lesson-textnote-zh' }, zh) : null))
         })))
       : null,
@@ -6669,8 +7858,10 @@ function LessonGrammarSection(props) {
   // ---------------------------------------------------------------------
 // Layer: 33 lesson-page — depends on: 00-platform, 01-domain, 05-data (`useIndex`/`useLesson`),
 // 06-store (`useNce`), 07-ui and the 30/31/32 fragments (paper, homework/practice blocks, sections).
-// The lesson detail page shell: one continuous page (header → anchor bar → 视频 → 课文 + 单词
-// → 语法 → 练习 → 结束), replacing the old stage bar + tabs.
+// The lesson detail page shell. Two modes under one header:
+//   - 学习闭环 (`props.renderFlow`, from 35-study-flow): the guided stage-by-stage loop
+//   - 全课资料: one continuous page (anchor bar → 视频 → 课文 + 单词 → 语法 → 练习)
+// Unfinished lessons open in the loop; finished ones open as reference.
 
 // ---------------------------------------------------------------------------
 // Page chrome: anchor bar, section wrapper and the per-step tick
@@ -6730,8 +7921,32 @@ function LessonStepToggle(props) {
 // Page
 // ---------------------------------------------------------------------------
 
+/** Which mode a lesson opens in: an explicit choice wins, otherwise unfinished lessons get the loop. */
+function lessonModeOf(lessonId, mastered) {
+  if (readUiFlag(`lesson-flow:${lessonId}`)) return 'flow'
+  if (readUiFlag(`lesson-ref:${lessonId}`)) return 'reference'
+  return mastered ? 'reference' : 'flow'
+}
+
+function LessonModeSwitch(props) {
+  const options = [
+    { id: 'flow', label: '学习闭环', icon: 'target', hint: '按 盲听→听写→精读→跟读→回译→练习 一步步学' },
+    { id: 'reference', label: '全课资料', icon: 'book', hint: '视频、课文、单词、语法、练习都在一页' },
+  ]
+  return h('div', { className: 'nce-lesson-mode', role: 'tablist', 'aria-label': '学习方式' }, options.map((option) => h('button', {
+    key: option.id,
+    type: 'button',
+    role: 'tab',
+    'aria-selected': props.mode === option.id,
+    className: cx('nce-lesson-mode-btn', props.mode === option.id && 'is-active'),
+    title: option.hint,
+    onClick: () => props.onChange(option.id),
+  }, Icon(option.icon, 14), h('span', null, option.label))))
+}
+
 function LessonPage(props) {
   const embedded = props !== null && typeof props === 'object' && props.embedded === true
+  const renderFlow = props !== null && typeof props === 'object' && typeof props.renderFlow === 'function' ? props.renderFlow : null
   const { nav, openLesson, progress, updateLesson, go, clearLessonTab } = useNce()
   const lessonId = Number(nav.lessonId) || 0
   const lessonState = useLesson(lessonId)
@@ -6744,6 +7959,10 @@ function LessonPage(props) {
   const [videoOpen, setVideoOpen] = useState(() => readUiFlag(`video-open:${lessonId}`))
   const rootRef = useRef(null)
   const anchor = LessonAnchorOf(nav.tab)
+  // `loop` / `loop:<stage>` deep links (今日 → 继续学习) open the study loop at a stage.
+  const loopLink = /^loop(?::(\w+))?$/.exec(String(nav.tab ?? ''))
+  const [flowStart, setFlowStart] = useState(loopLink !== null ? loopLink[1] ?? '' : '')
+  const [mode, setModeState] = useState(() => (loopLink !== null ? 'flow' : anchor !== '' ? 'reference' : lessonModeOf(lessonId, lessonStudyOf(progress, lessonId).mastered)))
 
   const rawLesson = lessonState.data
   const lesson = rawLesson !== null && rawLesson !== undefined && Number(rawLesson.id) === lessonId ? rawLesson : null
@@ -6768,6 +7987,30 @@ function LessonPage(props) {
     setVideoOpen(readUiFlag(`video-open:${lessonId}`))
   }, [lessonId])
 
+  // A deep link (loop stage or anchor) decides the mode for this lesson; consuming
+  // it clears `nav.tab`, and that second pass must not undo the choice.
+  const explicitRef = useRef(0)
+  useEffect(() => {
+    if (explicitRef.current !== lessonId) explicitRef.current = 0
+    if (loopLink !== null) {
+      explicitRef.current = lessonId
+      setFlowStart(loopLink[1] ?? '')
+      setModeState('flow')
+      clearLessonTab()
+      return
+    }
+    if (anchor !== '' || explicitRef.current === lessonId) return
+    setFlowStart('')
+    setModeState(lessonModeOf(lessonId, lessonStudyOf(progress, lessonId).mastered))
+  }, [lessonId, nav.tab, progress === null])
+
+  const setMode = (next) => {
+    writeUiFlag(`lesson-flow:${lessonId}`, next === 'flow')
+    writeUiFlag(`lesson-ref:${lessonId}`, next === 'reference')
+    setModeState(next)
+  }
+  const showFlow = renderFlow !== null && mode === 'flow'
+
   const toggleVideo = (next) => {
     const value = typeof next === 'boolean' ? next : !videoOpen
     writeUiFlag(`video-open:${lessonId}`, value)
@@ -6789,6 +8032,8 @@ function LessonPage(props) {
   // position instead of jumping again.
   useEffect(() => {
     if (anchor === '') return undefined
+    explicitRef.current = lessonId
+    setModeState('reference')
     const timer = setTimeout(() => {
       if (readScrollOffset(`lesson:${lessonId}`) <= 0) jumpToAnchor(anchor)
       clearLessonTab()
@@ -6835,6 +8080,7 @@ function LessonPage(props) {
   const titleEn = String(lesson.titleEn ?? '').trim()
   const titleZh = String(lesson.titleZh ?? '').trim()
   const done = state.status === 'done'
+  const loop = lessonStudyOf(progress, lessonId)
   const stepOf = (stepId) => LESSON_STEPS.find((item) => item.id === stepId) ?? { id: stepId, label: stepId }
   const stepToggle = (stepId) => h(LessonStepToggle, {
     step: stepOf(stepId),
@@ -6880,7 +8126,11 @@ function LessonPage(props) {
           },
           done
             ? h(Badge, { tone: 'success' }, '已学完')
-            : h(Badge, { tone: 'brand' }, `已完成 ${state.doneSteps}/${LESSON_STEPS.length}`))))),
+            : h(Badge, { tone: 'brand' }, `闭环 ${loop.doneCount}/${loop.plan.length}`)),
+          loop.review !== null ? h('span', { className: 'nce-lesson-head-review' }, nextReviewLabel(loop.review, Date.now())) : null))),
+    renderFlow !== null ? h(LessonModeSwitch, { mode, onChange: setMode }) : null,
+    showFlow ? renderFlow(lesson, flowStart) : null,
+    showFlow ? null : h(Fragment, null,
     h(LessonAnchorBar, { onJump: jumpToAnchor }),
     actionError !== null ? h(ErrorBox, { error: actionError, title: '操作没有保存成功' }) : null,
     h(LessonSection, {
@@ -6925,7 +8175,7 @@ function LessonPage(props) {
     }, h('div', { className: 'nce-lesson-exercise' },
       h(LessonHomeworkChecklist, { id: lessonId, lesson }),
       h(LessonPracticeBlocks, { lesson }),
-      h(LessonExerciseTab, { key: `paper-${lessonId}`, lesson })))))
+      h(LessonExerciseTab, { key: `paper-${lessonId}`, lesson }))))))
 }
 
 // ---------------------------------------------------------------------------
@@ -6973,6 +8223,23 @@ addCss(`
   }
   .nce-lesson-head-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; padding-top: 2px; }
   .nce-lesson-head-status { display: flex; align-items: center; gap: 6px; }
+  .nce-lesson-head-review { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+
+  /* 学习闭环 / 全课资料 switch under the header. */
+  .nce-lesson-mode {
+    display: inline-flex; gap: 2px; margin-top: 14px; padding: 3px;
+    border-radius: 11px; background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.1));
+  }
+  .nce-lesson-mode-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 14px;
+    border: 0; border-radius: 8px; background: transparent; cursor: pointer;
+    color: var(--dsw-alias-label-secondary, #8a8f98); font: inherit; font-size: 12.5px; font-weight: 600;
+    transition: background .14s ease, color .14s ease;
+  }
+  .nce-lesson-mode-btn.is-active {
+    color: var(--dsw-alias-label-primary, #1f2328); background: var(--dsw-alias-bg-base, #fff);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
+  }
 
   /* Sticky anchor bar: jump to video / text / words / grammar / exercise. */
   .nce-lesson-anchors {
@@ -7153,6 +8420,11 @@ addCss(`
 
   .nce-lesson-dialogue-row.is-clickable { cursor: pointer; }
   .nce-lesson-dialogue-row.is-clickable:hover { background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.06)); }
+  .nce-lesson-dialogue-row.is-playing {
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 9%, transparent);
+    box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary, #4c8dff);
+  }
+  .nce-lesson-dialogue-row.is-playing .nce-lesson-dialogue-sound { opacity: 1; }
   .nce-lesson-video-frame-wrap {
     position: relative; width: 100%; max-width: 900px; aspect-ratio: 16 / 9;
     border-radius: 13px; overflow: hidden;
@@ -7249,9 +8521,958 @@ addCss(`
 `)
 
   // ---------------------------------------------------------------------
+  // 34-study-drills.js
+  // ---------------------------------------------------------------------
+// Layer: 34 study drills — depends on: 00-platform, 04-tts (`playText`/`stopSpeech`/`audioState`), 05-data (`useWordbank`),
+// 06-store (`useNce`), 07-ui, 12-study-domain (`compareSentence`/`missedWords`), 13-nce-audio and 16-audio-player.
+// The interactive drills the study loop and the lesson review are built from:
+// whole-text playback (盲听 / 自动跟读), sentence dictation and back-translation
+// with a word-level diff, and shadowing with a local recording to compare against.
+
+// ---------------------------------------------------------------------------
+// Sentences + drafts
+// ---------------------------------------------------------------------------
+
+/** The lesson's speakable lines: `[{ lineIndex, en, zh, speaker }]` (question excluded). */
+function studySentences(lesson) {
+  return LessonArray(lesson?.dialogue)
+    .map((line, lineIndex) => ({
+      lineIndex,
+      en: String(line?.en ?? '').trim(),
+      zh: String(line?.zh ?? '').trim(),
+      speaker: String(line?.speaker ?? '').trim(),
+    }))
+    .filter((line) => /[A-Za-z]/.test(line.en))
+}
+
+const DRILL_KEY_PREFIX = 'dsh-nce/drill/v1/'
+
+/** Drill drafts survive panel unmounts: learners get interrupted mid-lesson. */
+function readDrill(name) {
+  try {
+    if (typeof window === 'undefined') return null
+    const raw = window.localStorage.getItem(DRILL_KEY_PREFIX + name)
+    const parsed = raw === null ? null : JSON.parse(raw)
+    return parsed !== null && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function writeDrill(name, value) {
+  try {
+    if (typeof window === 'undefined') return
+    if (value === null) window.localStorage.removeItem(DRILL_KEY_PREFIX + name)
+    else window.localStorage.setItem(DRILL_KEY_PREFIX + name, JSON.stringify(value))
+  } catch {
+    // Drafts are best effort.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Playback: speak a list of sentences one after another
+// ---------------------------------------------------------------------------
+
+/** Speak one line (original MP3 clip when available, else TTS) and resolve when idle (or `cancelled()`). */
+async function speakLineAndWait(lessonId, item, cancelled) {
+  const text = typeof item === 'string' ? item : String(item?.en ?? '')
+  const lineIndex = typeof item === 'string' ? -1 : Number(item?.lineIndex)
+  if (Number(lessonId) > 0 && Number.isInteger(lineIndex) && lineIndex >= 0 && nceAudioEnabled(lessonId)) {
+    const outcome = await playLessonLine(lessonId, lineIndex, text)
+    if (outcome === 'ended') return true
+    if (outcome === 'stopped') return false
+    // Fallback played via TTS — wait until TTS finishes.
+  } else {
+    await playText(text)
+  }
+  const started = Date.now()
+  while (!cancelled() && audioState.playing && Date.now() - started < 60_000) await sleep(120)
+  return !cancelled()
+}
+
+/**
+ * `{ playing, index, play(items, { lessonId, gap }), stop }`.
+ * - When `gap` === 0 and the lesson has an original MP3 recording, plays the
+ *   continuous recording from `track.bodyStart` (real dialogue cadence) and
+ *   tracks the active sentence dot via `useLessonAudio()`.
+ * - When `gap` > 0 (跟读), plays each line (original clip or TTS) with a
+ *   proportional pause to repeat aloud.
+ */
+function useSentencePlayer() {
+  const [state, setState] = useState({ playing: false, index: -1, nativeMode: false })
+  const runRef = useRef(0)
+
+  const stop = useCallback(() => {
+    runRef.current += 1
+    stopSpeech()
+    setState({ playing: false, index: -1, nativeMode: false })
+  }, [])
+
+  const play = useCallback(async (items, options) => {
+    runRef.current += 1
+    const run = runRef.current
+    const cancelled = () => runRef.current !== run
+    const gap = Number(options?.gap) || 0
+    const lessonId = Number(options?.lessonId) || 0
+
+    // Continuous native MP3 playback for blind listening.
+    if (gap === 0 && lessonId > 0 && nceAudioEnabled(lessonId)) {
+      const track = nceAudioTrack(lessonId)
+      if (track !== null) {
+        setState({ playing: true, index: 0, nativeMode: true })
+        const outcome = await playLessonClip(lessonId, { mode: 'body', start: track.bodyStart, end: 0 })
+        if (cancelled()) return false
+        if (outcome === 'ended') {
+          setState({ playing: false, index: -1, nativeMode: false })
+          return true
+        }
+        if (outcome === 'stopped') {
+          setState({ playing: false, index: -1, nativeMode: false })
+          return false
+        }
+        // outcome === 'fallback' → fall through to sentence-by-sentence TTS below.
+      }
+    }
+
+    for (let index = 0; index < items.length; index += 1) {
+      if (cancelled()) return false
+      const entry = items[index]
+      const text = typeof entry === 'string' ? entry : String(entry?.en ?? '')
+      setState({ playing: true, index, nativeMode: false })
+      const ok = await speakLineAndWait(lessonId, entry, cancelled)
+      if (!ok || cancelled()) {
+        setState({ playing: false, index: -1, nativeMode: false })
+        return false
+      }
+      const words = text.split(/\s+/).length
+      await sleep(gap > 0 ? Math.max(1400, words * 450 * gap) : 450)
+    }
+    if (cancelled()) return false
+    setState({ playing: false, index: -1, nativeMode: false })
+    return true
+  }, [])
+
+  useEffect(() => () => {
+    runRef.current += 1
+  }, [])
+
+  return { playing: state.playing, index: state.index, nativeMode: state.nativeMode, play, stop }
+}
+
+// ---------------------------------------------------------------------------
+// Word-level diff
+// ---------------------------------------------------------------------------
+
+function DiffLine(props) {
+  const result = props.result
+  if (result === null || result === undefined) return null
+  return h('div', { className: 'nce-diff' },
+    h('span', { className: cx('nce-diff-score', result.score >= 90 ? 'is-good' : result.score >= 70 ? 'is-mid' : 'is-low') }, `${result.score}%`),
+    h('span', { className: 'nce-diff-words nce-en' }, result.parts.map((part, index) => {
+      if (part.kind === 'ok') return h('span', { key: index, className: 'nce-diff-ok' }, part.word)
+      if (part.kind === 'wrong') {
+        return h('span', { key: index, className: 'nce-diff-wrong', title: `你写的是「${part.typed}」` },
+          h('s', null, part.typed), h('b', null, part.word))
+      }
+      if (part.kind === 'miss') return h('b', { key: index, className: 'nce-diff-miss', title: '漏掉的词' }, part.word)
+      return h('s', { key: index, className: 'nce-diff-extra', title: '多写的词' }, part.word)
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Sentence drill: dictation (listen → type) and back-translation (中文 → type)
+// ---------------------------------------------------------------------------
+
+/** First letters only: "W____ s____ i_ t___?" — a hint without the answer. */
+function backtransHint(text) {
+  return String(text ?? '').replace(/[A-Za-z]+/g, (word) => word[0] + '_'.repeat(Math.max(1, word.length - 1)))
+}
+
+/**
+ * props: `{ mode: 'dictation' | 'backtrans', items: [{ en, zh }], draftKey, onFinish(score, results) }`.
+ * Each line is answered, checked against the original and kept with its diff.
+ */
+function SentenceDrill(props) {
+  const mode = props.mode === 'backtrans' ? 'backtrans' : 'dictation'
+  const lessonId = Number(props.lessonId) || 0
+  const items = Array.isArray(props.items) ? props.items : []
+  const audio = useLessonAudio()
+  const { starWord, progress } = useNce()
+  const wordbank = useWordbank().data?.wordbank ?? null
+  const [draft, setDraft] = useState(() => readDrill(props.draftKey) ?? { answers: [], checked: [] })
+  const [hints, setHints] = useState({})
+  const [starred, setStarred] = useState({})
+  const inputRefs = useRef(null)
+
+  useEffect(() => {
+    setDraft(readDrill(props.draftKey) ?? { answers: [], checked: [] })
+    setHints({})
+  }, [props.draftKey])
+
+  const update = (next) => {
+    setDraft(next)
+    writeDrill(props.draftKey, next)
+  }
+  const answers = Array.isArray(draft.answers) ? draft.answers : []
+  const checked = Array.isArray(draft.checked) ? draft.checked : []
+  const results = items.map((item, index) => (checked[index] === true ? compareSentence(item.en, answers[index] ?? '') : null))
+  const doneCount = results.filter((result) => result !== null).length
+  const average = doneCount === 0 ? 0 : Math.round(results.reduce((sum, result) => sum + (result?.score ?? 0), 0) / doneCount)
+  const finished = items.length > 0 && doneCount === items.length
+  const missed = finished ? missedWords(results) : []
+  const bankKeys = useMemo(() => new Set((wordbank?.words ?? []).map((word) => word?.key ?? normWord(word?.word))), [wordbank])
+
+  const focusLine = (index) => {
+    const node = inputRefs.current?.[index]
+    if (node !== null && node !== undefined && typeof node.focus === 'function') node.focus()
+  }
+
+  const checkLine = (index) => {
+    const nextChecked = checked.slice()
+    nextChecked[index] = true
+    update({ answers, checked: nextChecked })
+    if (index + 1 < items.length) {
+      setTimeout(() => focusLine(index + 1), 0)
+      if (mode === 'dictation') playLessonLine(lessonId, items[index + 1].lineIndex, items[index + 1].en)
+    }
+  }
+
+  const setAnswer = (index, value) => {
+    const nextAnswers = answers.slice()
+    nextAnswers[index] = value
+    const nextChecked = checked.slice()
+    nextChecked[index] = false
+    update({ answers: nextAnswers, checked: nextChecked })
+  }
+
+  if (items.length === 0) {
+    return h('div', { className: 'nce-drill-empty' }, mode === 'backtrans'
+      ? '这一课没有可回译的中文译文，可以直接进入下一步。'
+      : '这一课没有可听写的句子，可以直接进入下一步。')
+  }
+
+  const hasOriginal = lessonId > 0 && nceAudioEnabled(lessonId)
+  return h('div', { className: 'nce-drill' },
+    h('div', { className: 'nce-drill-meter' },
+      h('span', null, `${doneCount} / ${items.length} 句已核对`),
+      doneCount > 0 ? h('span', { className: 'nce-drill-meter-avg' }, `平均 ${average}%`) : null,
+      mode === 'dictation' && hasOriginal ? h(Badge, { tone: 'brand' }, '原声录音') : null,
+      h(Bar, { value: doneCount, total: items.length }),
+      doneCount > 0 ? h(Btn, {
+        kind: 'quiet', size: 'sm', icon: 'refresh',
+        onClick: () => update({ answers: [], checked: [] }),
+      }, '重做') : null),
+    h('ol', { className: 'nce-drill-list' }, items.map((item, index) => {
+      const result = results[index]
+      return h('li', { key: index, className: cx('nce-drill-item', result !== null && 'is-checked') },
+        h('div', { className: 'nce-drill-prompt' },
+          h('span', { className: 'nce-drill-no' }, String(index + 1).padStart(2, '0')),
+          mode === 'dictation'
+            ? h('span', { className: 'nce-drill-audio' },
+              h(Btn, { kind: 'soft', size: 'sm', icon: 'play', onClick: () => playLessonLine(lessonId, item.lineIndex, item.en) }, '播放'),
+              h(Btn, { kind: 'quiet', size: 'sm', onClick: () => playLessonLine(lessonId, item.lineIndex, item.en, { playbackRate: 0.75, fallbackRate: 105 }), title: '慢速播放' }, '慢速'))
+            : h('span', { className: 'nce-drill-zh' }, item.zh),
+          mode === 'backtrans' && result === null
+            ? h(Btn, {
+              kind: 'quiet', size: 'sm', icon: 'eye',
+              onClick: () => setHints({ ...hints, [index]: !hints[index] }),
+            }, hints[index] ? '收起提示' : '首字母提示')
+            : null),
+        mode === 'backtrans' && hints[index] && result === null
+          ? h('div', { className: 'nce-drill-hint nce-en' }, backtransHint(item.en))
+          : null,
+        h('div', { className: 'nce-drill-answer' },
+          h('input', {
+            className: 'nce-drill-input nce-en',
+            value: answers[index] ?? '',
+            placeholder: mode === 'dictation' ? '听到什么写什么，拼不出来也先写' : '写出英文原句',
+            spellCheck: false,
+            autoComplete: 'off',
+            ref: (node) => {
+              if (inputRefs.current === null || inputRefs.current === undefined) inputRefs.current = []
+              inputRefs.current[index] = node
+            },
+            onChange: (event) => setAnswer(index, event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault()
+                checkLine(index)
+              }
+            },
+          }),
+          h(Btn, { kind: result === null ? 'primary' : 'ghost', size: 'sm', onClick: () => checkLine(index) }, result === null ? '核对' : '再核对')),
+        result !== null
+          ? h('div', { className: 'nce-drill-result' },
+            h(DiffLine, { result }),
+            h('div', { className: 'nce-drill-original' },
+              h('span', { className: 'nce-en' }, item.en),
+              h(Speaker, {
+                text: item.en,
+                active: lessonId > 0 && audio.lessonId === lessonId && audio.playing && audio.lineIndex === item.lineIndex,
+                onPlay: () => playLessonLine(lessonId, item.lineIndex, item.en, { toggle: true }),
+              }),
+              mode === 'dictation' && item.zh !== '' ? h('span', { className: 'nce-drill-original-zh' }, item.zh) : null))
+          : null)
+    })),
+    finished
+      ? h('div', { className: 'nce-drill-summary nce-card' },
+        h('div', { className: 'nce-drill-summary-head' },
+          h('strong', null, `本轮平均 ${average}%`),
+          h('span', null, average >= 80 ? '达到过关线（≥80%），可以进入下一步。' : '建议把标红的句子再听 / 再写一遍，≥80% 再往前走。')),
+        missed.length > 0
+          ? h('div', { className: 'nce-drill-missed' },
+            h('span', { className: 'nce-drill-missed-label' }, '这些词没写对：'),
+            missed.map((word) => {
+              const inBank = bankKeys.has(word)
+              const isStarred = starred[word] === true || progress?.words?.[word]?.starred === true
+              return h('span', { key: word, className: 'nce-drill-missed-word' },
+                h('span', { className: 'nce-en' }, word),
+                h(Speaker, { text: word }),
+                inBank ? h(Btn, {
+                  kind: 'quiet', size: 'sm', icon: 'star', active: isStarred,
+                  title: isStarred ? '已加入记忆卡' : '加入记忆卡',
+                  onClick: () => {
+                    setStarred({ ...starred, [word]: true })
+                    starWord(word, true).catch(() => {})
+                  },
+                }) : null)
+            }))
+          : null,
+        props.onFinish !== undefined
+          ? h('div', { className: 'nce-drill-summary-actions' },
+            h(Btn, { kind: 'primary', icon: 'check', onClick: () => props.onFinish(average, results) }, props.finishLabel ?? '记录成绩'))
+          : null)
+      : null)
+}
+
+// ---------------------------------------------------------------------------
+// Shadowing: original ▸ record ▸ compare
+// ---------------------------------------------------------------------------
+
+function recorderSupported() {
+  return typeof navigator !== 'undefined'
+    && navigator.mediaDevices !== undefined
+    && typeof navigator.mediaDevices.getUserMedia === 'function'
+    && typeof MediaRecorder !== 'undefined'
+}
+
+/** Per-line microphone takes, kept in memory only (never uploaded or stored). */
+function useRecorder() {
+  const [recording, setRecording] = useState(-1)
+  const [clips, setClips] = useState({})
+  const [error, setError] = useState('')
+  const recorderRef = useRef(null)
+  const clipsRef = useRef(null)
+
+  useEffect(() => () => {
+    for (const url of Object.values(clipsRef.current ?? {})) {
+      try {
+        URL.revokeObjectURL(url)
+      } catch {
+        // Best effort.
+      }
+    }
+  }, [])
+
+  const start = async (index) => {
+    setError('')
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const recorder = new MediaRecorder(stream)
+      const chunks = []
+      recorder.ondataavailable = (event) => {
+        if (event.data !== undefined && event.data.size > 0) chunks.push(event.data)
+      }
+      recorder.onstop = () => {
+        for (const track of stream.getTracks()) track.stop()
+        const url = URL.createObjectURL(new Blob(chunks, { type: recorder.mimeType || 'audio/webm' }))
+        setClips((previous) => {
+          if (previous[index] !== undefined) URL.revokeObjectURL(previous[index])
+          const next = { ...previous, [index]: url }
+          clipsRef.current = next
+          return next
+        })
+        setRecording(-1)
+      }
+      recorderRef.current = recorder
+      stopSpeech()
+      recorder.start()
+      setRecording(index)
+    } catch (failure) {
+      setRecording(-1)
+      setError(errorMessage(failure, '无法使用麦克风'))
+    }
+  }
+
+  const stop = () => {
+    try {
+      recorderRef.current?.stop()
+    } catch {
+      setRecording(-1)
+    }
+  }
+
+  const playClip = (index) => {
+    const url = clips[index]
+    if (url === undefined) return
+    stopSpeech()
+    try {
+      new Audio(url).play().catch(() => {})
+    } catch {
+      // Ignore.
+    }
+  }
+
+  return { supported: recorderSupported(), recording, clips, error, start, stop, playClip }
+}
+
+/** props: `{ lessonId?, items: [{ lineIndex, en, zh }], draftKey }` — returns nothing to the flow; the stage button records completion. */
+function ShadowDrill(props) {
+  const lessonId = Number(props.lessonId) || 0
+  const items = Array.isArray(props.items) ? props.items : []
+  const player = useSentencePlayer()
+  const audio = useLessonAudio()
+  const recorder = useRecorder()
+  const [smooth, setSmooth] = useState(() => readDrill(props.draftKey)?.smooth ?? {})
+  const smoothCount = items.filter((_, index) => smooth[index] === true).length
+
+  const toggleSmooth = (index) => {
+    const next = { ...smooth, [index]: !smooth[index] }
+    setSmooth(next)
+    writeDrill(props.draftKey, { smooth: next })
+  }
+
+  const hasOriginal = lessonId > 0 && nceAudioEnabled(lessonId)
+  return h('div', { className: 'nce-drill' },
+    h('div', { className: 'nce-drill-meter' },
+      h('span', null, `${smoothCount} / ${items.length} 句读顺了`),
+      hasOriginal ? h(Badge, { tone: 'brand' }, '原声录音') : null,
+      h(Bar, { value: smoothCount, total: items.length }),
+      player.playing
+        ? h(Btn, { kind: 'soft', size: 'sm', icon: 'close', onClick: player.stop }, '停止')
+        : h(Btn, {
+          kind: 'soft', size: 'sm', icon: 'play',
+          title: '每句播完留出跟读的停顿',
+          onClick: () => player.play(items, { lessonId, gap: 1.2 }),
+        }, '自动跟读（整篇）')),
+    recorder.supported ? null : h('p', { className: 'nce-drill-note' }, '当前环境不支持录音：跟读后凭耳朵对比原声，读顺了就勾上。'),
+    recorder.error !== '' ? h('p', { className: 'nce-drill-note is-error' }, `录音失败：${recorder.error}`) : null,
+    h('ol', { className: 'nce-drill-list' }, items.map((item, index) => {
+      const isRecording = recorder.recording === index
+      const linePlaying = player.index === index || (lessonId > 0 && audio.lessonId === lessonId && audio.playing && audio.lineIndex === item.lineIndex)
+      return h('li', {
+        key: index,
+        className: cx('nce-drill-item nce-shadow-item', linePlaying && 'is-playing', smooth[index] === true && 'is-checked'),
+      },
+      h('div', { className: 'nce-shadow-text' },
+        h('span', { className: 'nce-drill-no' }, String(index + 1).padStart(2, '0')),
+        h('span', { className: 'nce-shadow-en nce-en' }, item.en),
+        item.zh !== '' ? h('span', { className: 'nce-shadow-zh' }, item.zh) : null),
+      h('div', { className: 'nce-shadow-actions' },
+        h(Btn, { kind: 'ghost', size: 'sm', icon: 'sound', onClick: () => playLessonLine(lessonId, item.lineIndex, item.en, { toggle: true }) }, '原声'),
+        recorder.supported
+          ? h(Btn, {
+            kind: isRecording ? 'primary' : 'ghost', size: 'sm', icon: isRecording ? 'close' : 'pen',
+            onClick: () => (isRecording ? recorder.stop() : recorder.start(index)),
+          }, isRecording ? '停止录音' : '录我的')
+          : null,
+        recorder.clips[index] !== undefined
+          ? h(Btn, { kind: 'ghost', size: 'sm', icon: 'play', onClick: () => recorder.playClip(index) }, '听我的')
+          : null,
+        h(Btn, {
+          kind: smooth[index] === true ? 'soft' : 'quiet', size: 'sm', icon: 'check',
+          active: smooth[index] === true,
+          onClick: () => toggleSmooth(index),
+        }, '读顺了')))
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Blind listening: the whole text, no words on screen
+// ---------------------------------------------------------------------------
+
+/** props: `{ lessonId?, items, draftKey, compact? }` — counts full passes; text stays hidden until asked. */
+function ListenDrill(props) {
+  const lessonId = Number(props.lessonId) || 0
+  const items = Array.isArray(props.items) ? props.items : []
+  const player = useSentencePlayer()
+  const audio = useLessonAudio()
+  const saved = readDrill(props.draftKey) ?? {}
+  const [passes, setPasses] = useState(Number(saved.passes) || 0)
+  const [gist, setGist] = useState(typeof saved.gist === 'string' ? saved.gist : '')
+  const [reveal, setReveal] = useState(false)
+  const hasOriginal = lessonId > 0 && nceAudioEnabled(lessonId)
+
+  const persist = (patch) => writeDrill(props.draftKey, { passes, gist, ...patch })
+
+  const playAll = async () => {
+    const complete = await player.play(items, { lessonId })
+    if (complete) {
+      const next = passes + 1
+      setPasses(next)
+      persist({ passes: next })
+    }
+  }
+
+  let activeIndex = player.index
+  if (player.playing && player.nativeMode && audio.lessonId === lessonId && audio.lineIndex >= 0) {
+    const mapped = items.findIndex((item) => item.lineIndex === audio.lineIndex)
+    if (mapped >= 0) activeIndex = mapped
+  }
+
+  return h('div', { className: 'nce-listen' },
+    h('div', { className: 'nce-listen-stage' },
+      h('button', {
+        type: 'button',
+        className: cx('nce-listen-play', player.playing && 'is-playing'),
+        onClick: () => (player.playing ? player.stop() : playAll()),
+        'aria-label': player.playing ? '停止播放' : '播放全文',
+      }, Icon(player.playing ? 'close' : 'play', 26)),
+      h('div', { className: 'nce-listen-info' },
+        h('div', { className: 'nce-listen-title-row' },
+          h('div', { className: 'nce-listen-title' }, player.playing ? `正在播放 第 ${activeIndex + 1} / ${items.length} 句` : passes === 0 ? '播放全文' : `再听一遍（已听 ${passes} 遍）`),
+          hasOriginal ? h(Badge, { tone: 'brand' }, '原声录音') : null),
+        h('div', { className: 'nce-listen-dots' }, items.map((_, index) => h('i', {
+          key: index,
+          className: cx('nce-listen-dot', player.playing && index < activeIndex && 'is-past', player.playing && activeIndex === index && 'is-now'),
+        }))),
+        h('div', { className: 'nce-listen-passes' }, [1, 2, 3].map((pass) => h('span', {
+          key: pass,
+          className: cx('nce-listen-pass', passes >= pass && 'is-done'),
+        }, passes >= pass ? Icon('check', 11) : null, `第 ${pass} 遍`))))),
+    props.compact === true ? null : h('label', { className: 'nce-listen-gist' },
+      h('span', null, '听完写下你抓到的大意（中文也行）：谁、在哪、发生了什么？'),
+      h('textarea', {
+        value: gist,
+        rows: 2,
+        placeholder: '例如：老师在找一件白衬衫的主人……',
+        onChange: (event) => {
+          setGist(event.target.value)
+          persist({ gist: event.target.value })
+        },
+      })),
+    h('div', { className: 'nce-listen-reveal' },
+      h(Btn, {
+        kind: 'quiet', size: 'sm', icon: 'eye',
+        onClick: () => setReveal(!reveal),
+      }, reveal ? '隐藏原文' : passes < 3 ? '偷看原文（建议听满 3 遍再看）' : '对照原文'),
+      reveal ? h('ol', { className: 'nce-listen-text nce-en' }, items.map((item, index) => h('li', { key: index }, item.en))) : null))
+}
+
+addCss(`
+  .nce-drill { display: flex; flex-direction: column; gap: 10px; }
+  .nce-drill-empty, .nce-drill-note {
+    margin: 0; padding: 12px 14px; border-radius: 10px; font-size: 12.5px; line-height: 1.7;
+    color: var(--dsw-alias-label-secondary, #8a8f98);
+    background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.05));
+  }
+  .nce-drill-note.is-error { color: var(--dsw-alias-state-danger-primary, #d64545); }
+  .nce-drill-meter {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98);
+  }
+  .nce-drill-meter .nce-bar { flex: 1; min-width: 80px; }
+  .nce-drill-meter-avg { font-weight: 650; color: var(--dsw-alias-label-primary, #1f2328); font-variant-numeric: tabular-nums; }
+  .nce-drill-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .nce-drill-item {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.2)); border-radius: 12px;
+    background: var(--dsw-alias-bg-base, #fff);
+    transition: border-color .15s ease, background .15s ease;
+  }
+  .nce-drill-item.is-checked { background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.035)); }
+  .nce-drill-item.is-playing { border-color: var(--dsw-alias-brand-primary, #4c8dff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 14%, transparent); }
+  .nce-drill-prompt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .nce-drill-no { flex: none; width: 22px; font-size: 10.5px; font-weight: 650; color: var(--dsw-alias-label-secondary, #8a8f98); font-variant-numeric: tabular-nums; }
+  .nce-drill-audio { display: inline-flex; gap: 4px; }
+  .nce-drill-zh { flex: 1; min-width: 0; font-size: 13.5px; line-height: 1.6; }
+  .nce-drill-hint { padding-left: 30px; font-size: 14px; letter-spacing: .06em; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-drill-answer { display: flex; gap: 8px; padding-left: 30px; }
+  .nce-drill-input {
+    flex: 1; min-width: 0; height: 34px; padding: 0 11px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.3)); border-radius: 9px;
+    background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #1f2328);
+    font-size: 15px; outline: none;
+  }
+  .nce-drill-input:focus { border-color: var(--dsw-alias-brand-primary, #4c8dff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 16%, transparent); }
+  .nce-drill-result { display: flex; flex-direction: column; gap: 4px; padding-left: 30px; }
+  .nce-drill-original { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-drill-original-zh { font-size: 12px; }
+  .nce-diff { display: flex; align-items: baseline; gap: 10px; }
+  .nce-diff-score { flex: none; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; font-variant-numeric: tabular-nums; }
+  .nce-diff-score.is-good { color: var(--dsw-alias-state-success-primary, #2e9e5b); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e9e5b) 12%, transparent); }
+  .nce-diff-score.is-mid { color: #b7791f; background: rgba(214, 158, 46, .14); }
+  .nce-diff-score.is-low { color: var(--dsw-alias-state-danger-primary, #d64545); background: color-mix(in srgb, var(--dsw-alias-state-danger-primary, #d64545) 12%, transparent); }
+  .nce-diff-words { display: flex; flex-wrap: wrap; gap: 3px 6px; font-size: 15px; line-height: 1.6; }
+  .nce-diff-wrong s, .nce-diff-extra { color: var(--dsw-alias-state-danger-primary, #d64545); text-decoration-thickness: 1.5px; }
+  .nce-diff-wrong b, .nce-diff-miss { color: var(--dsw-alias-state-success-primary, #2e9e5b); font-weight: 650; }
+  .nce-diff-wrong { display: inline-flex; gap: 3px; }
+  .nce-diff-miss { border-bottom: 1.5px dashed currentColor; }
+  .nce-drill-summary { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; }
+  .nce-drill-summary-head { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-drill-summary-head strong { font-size: 15px; color: var(--dsw-alias-label-primary, #1f2328); }
+  .nce-drill-missed { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12.5px; }
+  .nce-drill-missed-label { color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-drill-missed-word {
+    display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 9px; border-radius: 999px;
+    background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.1)); font-size: 13.5px;
+  }
+  .nce-drill-summary-actions { display: flex; gap: 8px; }
+
+  .nce-shadow-item { flex-direction: row; align-items: center; flex-wrap: wrap; }
+  .nce-shadow-text { flex: 1 1 280px; min-width: 0; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .nce-shadow-en { font-size: 15px; line-height: 1.55; }
+  .nce-shadow-zh { flex-basis: 100%; padding-left: 30px; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-shadow-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+
+  .nce-listen { display: flex; flex-direction: column; gap: 14px; }
+  .nce-listen-stage {
+    display: flex; align-items: center; gap: 18px; padding: 20px 22px; border-radius: 16px;
+    background:
+      radial-gradient(120% 140% at 0% 0%, color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 12%, transparent) 0%, transparent 60%),
+      var(--dsw-alias-bg-layer-1, rgba(127,127,127,.05));
+  }
+  .nce-listen-play {
+    flex: none; width: 64px; height: 64px; border-radius: 50%; border: 0; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--dsw-alias-brand-primary, #4c8dff); color: var(--dsw-alias-bg-base, #fff);
+    box-shadow: 0 8px 22px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 32%, transparent);
+    transition: transform .15s ease;
+  }
+  .nce-listen-play:hover { transform: scale(1.04); }
+  .nce-listen-play.is-playing { animation: nce-pulse 1.6s ease-in-out infinite; }
+  @keyframes nce-pulse { 50% { box-shadow: 0 0 0 10px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 12%, transparent); } }
+  .nce-listen-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 9px; }
+  .nce-listen-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .nce-listen-title { font-size: 15px; font-weight: 650; }
+  .nce-listen-dots { display: flex; flex-wrap: wrap; gap: 4px; }
+  .nce-listen-dot { width: 18px; height: 5px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.2)); transition: background .2s ease; }
+  .nce-listen-dot.is-past { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 45%, transparent); }
+  .nce-listen-dot.is-now { background: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-listen-passes { display: flex; gap: 6px; flex-wrap: wrap; }
+  .nce-listen-pass {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px;
+    font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98);
+    border: 1px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.4));
+  }
+  .nce-listen-pass.is-done {
+    border-style: solid; border-color: transparent;
+    color: var(--dsw-alias-state-success-primary, #2e9e5b);
+    background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e9e5b) 12%, transparent);
+  }
+  .nce-listen-gist { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-listen-gist textarea {
+    resize: vertical; padding: 9px 11px; border-radius: 10px; font: inherit; font-size: 13px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.3));
+    background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #1f2328);
+  }
+  .nce-listen-reveal { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+  .nce-listen-text { margin: 0; padding-left: 22px; font-size: 14px; line-height: 1.9; }
+`)
+
+  // ---------------------------------------------------------------------
+  // 35-study-flow.js
+  // ---------------------------------------------------------------------
+// Layer: 35 study flow — depends on: 00-platform, 02-persistence (`readUiFlag`/`writeUiFlag`), 06-store (`useNce`), 07-ui,
+// 12-study-domain (stages, `lessonStudyOf`), 30/31/32 (paper, homework, lesson sections) and 34 (drills).
+// 学习闭环: the guided way through one lesson. A stepper on top, one stage at a
+// time below — each stage says what to do *and why* — and a mastery card that
+// hands the lesson over to spaced review.
+
+function StudyStepper(props) {
+  const info = props.info
+  return h('ol', { className: 'nce-flow-steps', 'aria-label': '本课学习闭环' }, info.plan.map((stageId, index) => {
+    const meta = STUDY_STAGE_META[stageId]
+    const done = info.legacyDone || info.stages[stageId] === true
+    const current = props.active === stageId
+    const recommended = info.next === stageId
+    return h('li', { key: stageId },
+      h('button', {
+        type: 'button',
+        className: cx('nce-flow-step', done && 'is-done', current && 'is-current', recommended && 'is-next'),
+        onClick: () => props.onPick(stageId),
+        title: `${meta.label}：${meta.goal}`,
+      },
+      h('span', { className: 'nce-flow-step-mark' }, done ? Icon('check', 12) : String(index + 1)),
+      h('span', { className: 'nce-flow-step-text' },
+        h('span', { className: 'nce-flow-step-label' }, meta.label),
+        h('span', { className: 'nce-flow-step-min' }, `${meta.minutes} 分钟`))))
+  }))
+}
+
+/** The 精读 self-check: comprehension, words, and explaining the grammar in your own words (Feynman). */
+const INTENSIVE_CHECKS = [
+  '不看译文，每一句都能说出意思',
+  '本课生词会读、会拼、知道怎么用',
+  '合上书，能用自己的话把本课语法讲给别人听（费曼）',
+]
+
+function IntensiveStage(props) {
+  const lesson = props.lesson
+  const lessonId = Number(lesson.id)
+  const [videoOpen, setVideoOpen] = useState(() => readUiFlag(`video-open:${lessonId}`))
+  const [checks, setChecks] = useState(() => INTENSIVE_CHECKS.map((_, index) => readUiFlag(`intensive:${lessonId}:${index}`)))
+  return h('div', { className: 'nce-flow-intensive' },
+    h('div', { className: 'nce-flow-video' },
+      h(Btn, {
+        kind: 'ghost', size: 'sm', icon: videoOpen ? 'chevronDown' : 'video',
+        onClick: () => {
+          writeUiFlag(`video-open:${lessonId}`, !videoOpen)
+          setVideoOpen(!videoOpen)
+        },
+      }, videoOpen ? '收起讲解视频' : '看老师讲解视频（B 站）'),
+      videoOpen ? h(LessonVideoSection, { id: lessonId, lesson }) : null),
+    h('div', { className: 'nce-lesson-cols' },
+      h(Section, { title: '课文', hint: '逐句点读，弄懂每句的意思和结构' }, h(LessonTextSection, { lesson })),
+      h(Section, { title: '生词', hint: '★ 加入记忆卡，交给间隔重复' }, h(LessonWordsSection, { lesson }))),
+    h(Section, { title: '语法', hint: '课文注释 + 课堂笔记' }, h(LessonGrammarSection, { lesson })),
+    h('div', { className: 'nce-flow-checks nce-card' },
+      h('div', { className: 'nce-flow-checks-title' }, '过关自检'),
+      INTENSIVE_CHECKS.map((text, index) => h('label', { key: index, className: cx('nce-flow-check', checks[index] && 'is-done') },
+        h('input', {
+          type: 'checkbox',
+          checked: checks[index] === true,
+          onChange: () => {
+            const next = checks.slice()
+            next[index] = !next[index]
+            writeUiFlag(`intensive:${lessonId}:${index}`, next[index])
+            setChecks(next)
+          },
+        }),
+        h('span', null, text)))))
+}
+
+function ExerciseStage(props) {
+  const lesson = props.lesson
+  return h('div', { className: 'nce-lesson-exercise' },
+    h(LessonHomeworkChecklist, { id: Number(lesson.id), lesson }),
+    h(LessonPracticeBlocks, { lesson }),
+    h(LessonExerciseTab, { key: `paper-${lesson.id}`, lesson }))
+}
+
+function StudyMastered(props) {
+  const { openLesson, go } = useNce()
+  const info = props.info
+  const lessonId = props.lessonId
+  return h('div', { className: 'nce-flow-mastered' },
+    h('div', { className: 'nce-flow-mastered-icon' }, Icon('check', 22)),
+    h('div', { className: 'nce-flow-mastered-body' },
+      h('div', { className: 'nce-flow-mastered-title' }, `第 ${lessonId} 课已过关`),
+      h('p', null, info.review !== null
+        ? `已进入课文回顾：${nextReviewLabel(info.review, Date.now())}，之后按 1 → 3 → 7 → 14 → 30 天的间隔再回来，每次 3–5 分钟。`
+        : '这一课在新版之前就学完了，去「今日」把它加入课文回顾，按间隔复习才不会忘。'),
+      h('div', { className: 'nce-flow-mastered-actions' },
+        lessonId < 144 ? h(Btn, { kind: 'primary', icon: 'arrowRight', onClick: () => openLesson(lessonId + 1, 'loop') }, `开始第 ${lessonId + 1} 课`) : null,
+        h(Btn, { kind: 'ghost', icon: 'home', onClick: () => go('today') }, '回到今日'))))
+}
+
+/** props: `{ lesson, startStage? }` */
+function StudyFlow(props) {
+  const lesson = props.lesson
+  const lessonId = Number(lesson.id)
+  const { progress, studyStage } = useNce()
+  const info = lessonStudyOf(progress, lessonId)
+  const items = useMemo(() => studySentences(lesson), [lesson])
+  const pick = (stageId) => (info.plan.includes(stageId) ? stageId : '')
+  const [active, setActive] = useState(() => pick(props.startStage) || info.next || info.plan[0])
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(null)
+  const [justMastered, setJustMastered] = useState(false)
+  const topRef = useRef(null)
+
+  useEffect(() => {
+    setActive(pick(props.startStage) || lessonStudyOf(progress, lessonId).next || stagesForLesson(lessonId)[0])
+    setJustMastered(false)
+  }, [lessonId, props.startStage])
+
+  const stage = STUDY_STAGE_META[active] ?? STUDY_STAGE_META[info.plan[0]]
+  const done = info.legacyDone || info.stages[stage.id] === true
+  const position = info.plan.indexOf(stage.id)
+  const nextId = info.plan.slice(position + 1).find((id) => !info.stages[id]) ?? info.plan[position + 1] ?? ''
+
+  const goTo = (stageId) => {
+    setActive(stageId)
+    const node = topRef.current
+    if (node !== null && node !== undefined && typeof node.scrollIntoView === 'function') node.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
+
+  const complete = (score) => {
+    setPending(true)
+    setError(null)
+    studyStage(lessonId, stage.id, true, score)
+      .then((result) => {
+        if (result.mastered === true) setJustMastered(true)
+        else if (nextId !== '') goTo(nextId)
+      })
+      .catch(setError)
+      .finally(() => setPending(false))
+  }
+
+  const undo = () => {
+    setPending(true)
+    studyStage(lessonId, stage.id, false).catch(setError).finally(() => setPending(false))
+  }
+
+  let body = null
+  if (stage.id === 'listen') body = h(ListenDrill, { lessonId, items, draftKey: `listen:${lessonId}` })
+  else if (stage.id === 'dictation') {
+    body = h(SentenceDrill, {
+      lessonId, mode: 'dictation', items, draftKey: `dictation:${lessonId}`,
+      finishLabel: done ? '更新成绩' : '记录成绩并进入下一步',
+      onFinish: (score) => complete(score),
+    })
+  } else if (stage.id === 'intensive') body = h(IntensiveStage, { lesson })
+  else if (stage.id === 'shadow') body = h(ShadowDrill, { lessonId, items, draftKey: `shadow:${lessonId}` })
+  else if (stage.id === 'backtrans') {
+    body = h(SentenceDrill, {
+      lessonId, mode: 'backtrans', items: items.filter((item) => item.zh !== ''), draftKey: `backtrans:${lessonId}`,
+      finishLabel: done ? '更新成绩' : '记录成绩并进入下一步',
+      onFinish: (score) => complete(score),
+    })
+  } else if (stage.id === 'exercise') body = h(ExerciseStage, { lesson })
+
+  const score = info.scores?.[stage.id]
+  const nextLabel = nextId !== '' ? STUDY_STAGE_META[nextId].label : ''
+  const scored = stage.id === 'dictation' || (stage.id === 'backtrans' && items.some((item) => item.zh !== ''))
+
+  return h('div', { className: 'nce-flow', ref: topRef },
+    h('div', { className: 'nce-flow-head' },
+      h(StudyStepper, { info, active: stage.id, onPick: goTo }),
+      h('div', { className: 'nce-flow-progress' }, `${info.doneCount} / ${info.plan.length}`)),
+    (justMastered || (info.mastered && info.doneCount === info.plan.length && position === info.plan.length - 1))
+      ? h(StudyMastered, { info, lessonId })
+      : null,
+    h('section', { className: 'nce-flow-stage' },
+      h('header', { className: 'nce-flow-stage-head' },
+        h('div', { className: 'nce-flow-stage-icon' }, Icon(stage.icon, 18)),
+        h('div', { className: 'nce-flow-stage-titles' },
+          h('div', { className: 'nce-flow-stage-eyebrow' }, `第 ${position + 1} 步 · 约 ${stage.minutes} 分钟${Number.isFinite(score) ? ` · 上次 ${score}%` : ''}`),
+          h('h2', { className: 'nce-flow-stage-title' }, `${stage.label}：${stage.goal}`),
+          h('p', { className: 'nce-flow-stage-why' }, Icon('info', 12), h('span', null, stage.why))),
+        done ? h(Badge, { tone: 'success' }, '已完成') : null),
+      error !== null ? h(ErrorBox, { error, title: '没有保存成功' }) : null,
+      h('div', { className: 'nce-flow-stage-body' }, body),
+      h('footer', { className: 'nce-flow-stage-foot' },
+        done
+          ? h(Fragment, null,
+            h('span', { className: 'nce-flow-stage-done' }, Icon('check', 13), `「${stage.label}」已完成`),
+            h(Btn, { kind: 'quiet', size: 'sm', disabled: pending, onClick: undo }, '撤销'),
+            nextId !== '' ? h(Btn, { kind: 'primary', icon: 'arrowRight', onClick: () => goTo(nextId) }, `下一步：${nextLabel}`) : null)
+          : h(Fragment, null,
+            scored ? h('span', { className: 'nce-flow-stage-tip' }, '全部核对完后，在上方「记录成绩」；也可以先跳过。') : null,
+            h(Btn, {
+              kind: scored ? 'ghost' : 'primary', icon: 'check', disabled: pending,
+              onClick: () => complete(),
+            }, nextId !== '' ? `完成「${stage.label}」→ ${nextLabel}` : `完成「${stage.label}」，本课过关`)))))
+}
+
+addCss(`
+  .nce-flow { display: flex; flex-direction: column; gap: 14px; margin-top: 14px; scroll-margin-top: 12px; }
+  .nce-flow-head {
+    position: sticky; top: 0; z-index: 7;
+    display: flex; align-items: center; gap: 10px; padding: 6px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.2)); border-radius: 14px;
+    background: color-mix(in srgb, var(--dsw-alias-bg-base, #fff) 94%, transparent);
+    backdrop-filter: blur(8px);
+  }
+  .nce-flow-steps { list-style: none; margin: 0; padding: 0; flex: 1; min-width: 0; display: flex; gap: 4px; overflow-x: auto; }
+  .nce-flow-steps > li { flex: 1 1 0; min-width: 92px; }
+  .nce-flow-step {
+    width: 100%; display: flex; align-items: center; gap: 8px; padding: 7px 10px;
+    border: 1px solid transparent; border-radius: 10px; background: transparent;
+    color: var(--dsw-alias-label-secondary, #8a8f98); font: inherit; text-align: left; cursor: pointer;
+    transition: background .14s ease, color .14s ease, border-color .14s ease;
+  }
+  .nce-flow-step:hover { background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.08)); }
+  .nce-flow-step.is-current {
+    color: var(--dsw-alias-label-primary, #1f2328);
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 10%, transparent);
+    border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 35%, transparent);
+  }
+  .nce-flow-step-mark {
+    flex: none; width: 22px; height: 22px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums;
+    border: 1.5px solid var(--dsw-alias-border-l2, rgba(127,127,127,.4));
+  }
+  .nce-flow-step.is-next .nce-flow-step-mark { border-color: var(--dsw-alias-brand-primary, #4c8dff); color: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-flow-step.is-done .nce-flow-step-mark {
+    border-color: transparent; color: var(--dsw-alias-bg-base, #fff);
+    background: var(--dsw-alias-state-success-primary, #2e9e5b);
+  }
+  .nce-flow-step-text { min-width: 0; display: flex; flex-direction: column; line-height: 1.25; }
+  .nce-flow-step-label { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
+  .nce-flow-step-min { font-size: 10px; opacity: .8; white-space: nowrap; }
+  .nce-flow-progress { flex: none; padding: 0 8px; font-size: 11.5px; font-weight: 650; color: var(--dsw-alias-label-secondary, #8a8f98); font-variant-numeric: tabular-nums; }
+
+  .nce-flow-stage {
+    display: flex; flex-direction: column; gap: 14px; padding: 18px 20px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.18)); border-radius: 16px;
+    background: var(--dsw-alias-bg-base, #fff);
+  }
+  .nce-flow-stage-head { display: flex; align-items: flex-start; gap: 12px; }
+  .nce-flow-stage-icon {
+    flex: none; width: 38px; height: 38px; border-radius: 11px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--dsw-alias-brand-primary, #4c8dff);
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 11%, transparent);
+  }
+  .nce-flow-stage-titles { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  .nce-flow-stage-eyebrow { font-size: 10.5px; font-weight: 650; letter-spacing: .06em; color: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-flow-stage-title { margin: 0; font-size: 17px; font-weight: 680; line-height: 1.35; }
+  .nce-flow-stage-why {
+    margin: 0; display: flex; align-items: flex-start; gap: 6px;
+    font-size: 12px; line-height: 1.65; color: var(--dsw-alias-label-secondary, #8a8f98);
+  }
+  .nce-flow-stage-why .nce-icon { flex: none; margin-top: 3px; }
+  .nce-flow-stage-foot {
+    display: flex; align-items: center; justify-content: flex-end; gap: 10px; flex-wrap: wrap;
+    padding-top: 12px; border-top: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.14));
+  }
+  .nce-flow-stage-tip { margin-right: auto; font-size: 11.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-flow-stage-done {
+    margin-right: auto; display: inline-flex; align-items: center; gap: 5px;
+    font-size: 12px; font-weight: 600; color: var(--dsw-alias-state-success-primary, #2e9e5b);
+  }
+
+  .nce-flow-intensive { display: flex; flex-direction: column; gap: 6px; }
+  .nce-flow-video { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+  .nce-flow-video > :not(button) { align-self: stretch; }
+  .nce-flow-checks { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; margin-top: 8px; }
+  .nce-flow-checks-title { font-size: 12.5px; font-weight: 680; }
+  .nce-flow-check { display: flex; align-items: flex-start; gap: 9px; font-size: 12.5px; line-height: 1.6; cursor: pointer; }
+  .nce-flow-check input { margin-top: 3px; accent-color: var(--dsw-alias-state-success-primary, #2e9e5b); }
+  .nce-flow-check.is-done span { color: var(--dsw-alias-label-secondary, #8a8f98); }
+
+  .nce-flow-mastered {
+    display: flex; align-items: flex-start; gap: 14px; padding: 16px 18px; border-radius: 16px;
+    background:
+      radial-gradient(120% 160% at 0% 0%, color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e9e5b) 14%, transparent) 0%, transparent 62%),
+      var(--dsw-alias-bg-layer-1, rgba(127,127,127,.04));
+    border: 1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e9e5b) 30%, transparent);
+  }
+  .nce-flow-mastered-icon {
+    flex: none; width: 40px; height: 40px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--dsw-alias-bg-base, #fff); background: var(--dsw-alias-state-success-primary, #2e9e5b);
+  }
+  .nce-flow-mastered-body { flex: 1; min-width: 0; }
+  .nce-flow-mastered-title { font-size: 16px; font-weight: 700; }
+  .nce-flow-mastered-body p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.7; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-flow-mastered-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+
+  @container (max-width: 640px) {
+    .nce-flow-step-min { display: none; }
+    .nce-flow-steps > li { min-width: 70px; }
+    .nce-flow-stage { padding: 14px; }
+  }
+`)
+
+  // ---------------------------------------------------------------------
   // 40-home.js
   // ---------------------------------------------------------------------
-// Layer: 40 course home — depends on: 00–07 foundation, 01-domain (`LESSON_STEPS`) + 33 (`LessonPage`).
+// Layer: 40 course home — depends on: 00–07 foundation, 01-domain (`LESSON_STEPS`), 12-study-domain (`lessonStudyOf`),
+// 33 (`LessonPage`) and 35 (`StudyFlow`, handed to the lesson page as its 学习闭环 mode).
 
 // ---------------------------------------------------------------------------
 // 课程 tab, two regions: the persistent lesson list on the left and the selected
@@ -7319,15 +9540,18 @@ function CourseRow(props) {
     String(lesson.titleZh ?? '').trim() !== ''
       ? h('span', { className: 'nce-course-zh' }, String(lesson.titleZh).trim())
       : null,
-    h('span', { className: 'nce-course-stages', title: '单词 → 语法 → 练习' },
-      LESSON_STEPS.map((step) => {
-        const finished = state.steps !== null && state.steps !== undefined && state.steps[step.id] === true
+    h('span', { className: 'nce-course-stages', title: props.loop.plan.map((id) => STUDY_STAGE_META[id].label).join(' → ') },
+      props.loop.plan.map((stageId) => {
+        const finished = props.loop.legacyDone || props.loop.stages[stageId] === true
         return h('i', {
-          key: step.id,
+          key: stageId,
           className: cx('nce-course-stage-dot', finished && 'is-done'),
-          title: `${step.label}${finished ? ' ✓' : ''}`,
+          title: `${STUDY_STAGE_META[stageId].label}${finished ? ' ✓' : ''}`,
         })
-      }))),
+      }),
+      props.loop.review !== null && Number(props.loop.review.due) <= Date.now()
+        ? h('span', { className: 'nce-course-due' }, '待回顾')
+        : null)),
   h('select', {
     className: cx('nce-course-status', `is-${state.state}`),
     value: state.state,
@@ -7352,9 +9576,9 @@ function CourseWelcome() {
   return h('div', { className: 'nce-split-welcome' },
     h('div', { className: 'nce-split-welcome-eyebrow' }, 'NEW CONCEPT ENGLISH · BOOK 1'),
     h('h1', { className: 'nce-split-welcome-title' }, '新概念英语 第一册'),
-    h('p', { className: 'nce-split-welcome-text' }, `共 144 课，已学 ${done} 课。在左侧选一课开始，学完顺手把记忆卡复习一下。`),
+    h('p', { className: 'nce-split-welcome-text' }, `共 144 课，已学 ${done} 课。在左侧选一课开始，或者先看看今天该做什么。`),
     h('div', { className: 'nce-split-welcome-actions' },
-      h(Btn, { kind: 'primary', icon: 'refresh', onClick: () => go('review') }, '今日复习')))
+      h(Btn, { kind: 'primary', icon: 'target', onClick: () => go('today') }, '今日任务')))
 }
 
 function HomePage() {
@@ -7490,6 +9714,7 @@ function HomePage() {
                   key: lesson.id,
                   lesson,
                   state: lessonStateOf(progress, lesson.id),
+                  loop: lessonStudyOf(progress, lesson.id),
                   active: lesson.id === selectedId,
                   onOpen: () => {
                     openLesson(lesson.id)
@@ -7503,7 +9728,9 @@ function HomePage() {
           h(Btn, { kind: 'quiet', size: 'sm', icon: 'arrowLeft', onClick: () => setShowDetail(false) }, '课程列表'),
           h('span', { className: 'nce-split-backbar-title' },
             lessonTitle(lessons.find((lesson) => lesson.id === selectedId) ?? null))),
-        selectedId > 0 ? h(LessonPage, { embedded: true }) : h(CourseWelcome))))
+        selectedId > 0
+          ? h(LessonPage, { embedded: true, renderFlow: (lesson, startStage) => h(StudyFlow, { lesson, startStage }) })
+          : h(CourseWelcome))))
 }
 
 addCss(`
@@ -7579,6 +9806,10 @@ addCss(`
     background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.18));
   }
   .nce-course-stage-dot.is-done { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 65%, transparent); }
+  .nce-course-due {
+    margin-left: 4px; padding: 0 5px; border-radius: 4px; font-size: 9.5px; font-weight: 650; line-height: 14px;
+    color: #b7791f; background: rgba(214, 158, 46, .14);
+  }
   /* Status dropdown: the only place a lesson's 未学习 / 学习中 / 已学习 is edited. */
   .nce-course-status {
     flex: none; height: 22px; max-width: 82px; padding: 0 2px 0 7px;
@@ -7623,6 +9854,505 @@ addCss(`
       border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.16));
       background: var(--dsw-alias-bg-base, #fff);
     }
+  }
+`)
+
+  // ---------------------------------------------------------------------
+  // 45-today.js
+  // ---------------------------------------------------------------------
+// Layer: 45 today — depends on: 00–07 foundation, 12-study-domain (plan/chain/forecast), 15-mistakes (`useMistakeCount`),
+// 40-home (`ContinueTarget`).
+// 今日: the panel's front door. It answers one question — "what do I do now?" —
+// as an ordered list (review before new material), then keeps the habit visible:
+// a when-then anchor, the week against the goal, the chain, and the book forecast.
+
+const TODAY_WEEKS = 16
+
+/** The research behind the loop, one line each, shown on demand. */
+const STUDY_PRINCIPLES = [
+  { title: '间隔重复', text: '课文过关后按 1 → 3 → 7 → 14 → 30 天回顾，单词卡同理。分散复习远胜集中突击。', source: 'Ebbinghaus；Cepeda et al. 2006' },
+  { title: '提取练习', text: '听写、回译、做题都是「先自己想、再对答案」。主动回忆比反复看书记得牢。', source: 'Roediger & Karpicke 2006；Dunlosky et al. 2013' },
+  { title: '先听后说、先读后写', text: '新概念作者亚历山大在前言里定下的顺序：听到的再说，说过的再读，读过的再写。', source: 'L. G. Alexander, NCE 前言' },
+  { title: '注意到差距', text: '盲听 + 听写把「没听出 / 拼错」的地方逼出来，这些就是本课真正的重点。', source: 'Schmidt 1990 注意假说' },
+  { title: '一课吃透再走', text: '每一步有过关线（听写 / 回译 ≥80%），没过就再练，不追进度。', source: 'Bloom 掌握学习' },
+  { title: '执行意图', text: '把「什么时候学」绑在一个固定场景上：「当 ___ 时，我就 ___」，坚持率显著更高。', source: 'Gollwitzer 1999' },
+  { title: '最小行动 & 不连断两天', text: '状态差的日子只做 2 分钟也算数；断一天没关系，别断第二天。习惯平均要 ~66 天成形。', source: 'Fogg Tiny Habits；Lally et al. 2010' },
+]
+
+function TodayTask(props) {
+  const clear = props.count === 0
+  return h('li', { className: cx('nce-today-task', clear && 'is-clear', props.primary && 'is-primary') },
+    h('span', { className: 'nce-today-task-icon' }, clear ? Icon('check', 16) : Icon(props.icon, 16)),
+    h('span', { className: 'nce-today-task-body' },
+      h('span', { className: 'nce-today-task-title' }, props.title),
+      h('span', { className: 'nce-today-task-hint' }, clear ? props.clearText : props.hint)),
+    clear ? null : h('span', { className: 'nce-today-task-min' }, `≈${Math.max(1, Math.round(props.minutes))} 分钟`),
+    clear ? null : h(Btn, { kind: props.primary ? 'primary' : 'ghost', size: 'sm', icon: 'arrowRight', onClick: props.onGo }, props.action))
+}
+
+function TodayAnchor(props) {
+  const { saveGoal } = useNce()
+  const goal = props.goal
+  const [editing, setEditing] = useState(false)
+  const [cue, setCue] = useState(goal.cue)
+  const [action, setAction] = useState(goal.action)
+  const [weekly, setWeekly] = useState(goal.weeklyDays)
+  const empty = goal.cue === '' || goal.action === ''
+
+  if (!editing && !empty) {
+    return h('div', { className: 'nce-today-anchor' },
+      h('div', { className: 'nce-today-anchor-text' },
+        h('span', null, '当'), h('b', null, goal.cue), h('span', null, '，我就'), h('b', null, goal.action), h('span', null, '。')),
+      h(Btn, { kind: 'quiet', size: 'sm', icon: 'pen', title: '修改习惯锚点', onClick: () => setEditing(true) }))
+  }
+  return h('div', { className: 'nce-today-anchor is-editing' },
+    h('p', { className: 'nce-today-anchor-lead' }, '给学习找一个固定的「触发场景」，比「有空就学」可靠得多：'),
+    h('div', { className: 'nce-today-anchor-form' },
+      h('span', null, '当'),
+      h('input', { value: cue, placeholder: '坐上下班地铁', maxLength: 60, onChange: (event) => setCue(event.target.value) }),
+      h('span', null, '，我就'),
+      h('input', { value: action, placeholder: '盲听一课 10 分钟', maxLength: 60, onChange: (event) => setAction(event.target.value) })),
+    h('div', { className: 'nce-today-anchor-form' },
+      h('span', null, '每周目标'),
+      h('select', { value: weekly, onChange: (event) => setWeekly(Number(event.target.value)) },
+        [3, 4, 5, 6, 7].map((value) => h('option', { key: value, value }, `${value} 天`))),
+      h('span', { className: 'nce-today-anchor-note' }, '在职学习者的经验值：每周 ≥5 次、每次 30–60 分钟')),
+    h('div', { className: 'nce-today-anchor-actions' },
+      h(Btn, {
+        kind: 'primary', size: 'sm', icon: 'check',
+        disabled: cue.trim() === '' || action.trim() === '',
+        onClick: () => saveGoal({ cue, action, weeklyDays: weekly }).then(() => setEditing(false)).catch(() => {}),
+      }, '保存'),
+      editing ? h(Btn, { kind: 'quiet', size: 'sm', onClick: () => setEditing(false) }, '取消') : null))
+}
+
+function TodayChain(props) {
+  const columns = props.columns
+  return h('div', { className: 'nce-today-chain', role: 'img', 'aria-label': `最近 ${columns.length} 周的学习日` },
+    columns.map((days, index) => h('div', { key: index, className: 'nce-today-chain-col' },
+      days.map((day) => h('i', {
+        key: day.key,
+        title: day.future ? '' : `${day.key}${day.active ? ' · 学了' : ''}`,
+        className: cx('nce-today-chain-cell', day.active && 'is-active', day.future && 'is-future', day.today && 'is-today'),
+      })))))
+}
+
+function TodayPage() {
+  const { progress, go, openLesson, enrollLessons } = useNce()
+  const indexState = useIndex()
+  const wordbankState = useWordbank()
+  const mistakeCount = useMistakeCount()
+  const [showWhy, setShowWhy] = useState(() => readUiFlag('today-why'))
+  const [enrolling, setEnrolling] = useState(false)
+  const index = indexState.data?.index ?? null
+  const now = Date.now()
+
+  if (progress === null && indexState.loading) return h('div', { className: 'nce-wrap' }, h(Loading, { text: '正在准备今天的计划…' }))
+  if (indexState.error !== null && index === null) {
+    return h('div', { className: 'nce-wrap' }, h(DatasetErrorBox, { error: indexState.error, onRetry: indexState.reload }))
+  }
+
+  const total = Number(index?.book?.lessonCount) || 144
+  const reviews = lessonReviewQueue(progress, now)
+  const unscheduled = unscheduledDoneLessons(progress)
+  const cardsDue = dueWordCount(progress, wordbankState.data?.wordbank ?? null)
+  const target = index !== null ? ContinueTarget(progress, index) : null
+  const loop = target !== null ? lessonStudyOf(progress, target.id) : null
+  const nextStage = loop !== null && loop.next !== '' ? STUDY_STAGE_META[loop.next] : null
+  const remainingMinutes = loop === null ? 0 : loop.plan.filter((id) => !loop.stages[id]).reduce((sum, id) => sum + STUDY_STAGE_META[id].minutes, 0)
+  const goal = progress?.study?.goal ?? { weeklyDays: 5, cue: '', action: '' }
+  const active = activeDaySet(progress)
+  const week = weekStrip(active, now)
+  const weekDone = week.filter((day) => day.active).length
+  const chain = currentChain(active, now)
+  const studiedToday = active.has(dayKey(new Date(now)))
+  const forecast = bookForecast(progress, total, now)
+  const phase = studyPhaseOf(target?.id ?? 1)
+  const totalMinutes = reviews.length * 4 + cardsDue * 0.15 + Math.min(mistakeCount, 5) + remainingMinutes
+  const hour = new Date(now).getHours()
+  const greeting = hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好'
+  const minimal = target !== null ? (Number(target.id) % 2 === 1 ? 'listen' : 'dictation') : 'listen'
+
+  return h('div', { className: 'nce-wrap nce-today' },
+    h('header', { className: 'nce-today-hero' },
+      h('div', { className: 'nce-today-hero-main' },
+        h('div', { className: 'nce-today-eyebrow' }, `${dayKey(new Date(now))} · 阶段 ${phase.index}「${phase.label}」`),
+        h('h1', { className: 'nce-today-title' }, studiedToday ? `${greeting}，今天已经在路上了` : `${greeting}，今天学一点就好`),
+        h('p', { className: 'nce-today-sub' }, totalMinutes > 0
+          ? `今天的计划大约 ${Math.round(totalMinutes)} 分钟：先复习，再学新内容。`
+          : '今天的任务都清空了，可以提前学下一课，或者去音标页练练耳朵。')),
+      h('div', { className: 'nce-today-hero-stats' },
+        h(Stat, { value: chain, unit: '天', label: '连续学习', hint: chain === 0 ? '今天开个头' : '别断第二天' }),
+        h(Stat, { value: `${weekDone}/${goal.weeklyDays}`, label: '本周目标', hint: weekDone >= goal.weeklyDays ? '已达成' : `还差 ${goal.weeklyDays - weekDone} 天` }),
+        h(Stat, { value: forecast.done, unit: `/${total}`, label: '已学完', hint: forecast.finish !== '' ? `按近两周节奏 ${forecast.finish} 学完` : '近两周还没有完成新课' }))),
+
+    missedOnce(active, now)
+      ? h('div', { className: 'nce-today-banner' }, Icon('flame', 16),
+        h('span', null, '昨天断了一天，没关系——关键是别断第二天。今天哪怕只做下面的「2 分钟版本」也算数。'))
+      : null,
+
+    h('div', { className: 'nce-today-grid' },
+      h('div', { className: 'nce-today-col' },
+        h(Section, { title: '今日任务', hint: '按顺序做：先清到期复习，再学新课' },
+          h('ol', { className: 'nce-today-tasks' },
+            h(TodayTask, {
+              icon: 'refresh', count: reviews.length,
+              title: reviews.length > 0 ? `课文回顾 ${reviews.length} 课` : '课文回顾',
+              hint: `第 ${reviews.slice(0, 4).map((item) => item.id).join('、')}${reviews.length > 4 ? ' 等' : ''} 课到期：盲听一遍 + 回译 3 句 + 自评`,
+              clearText: '没有到期的课文回顾',
+              minutes: reviews.length * 4, action: '开始回顾', primary: reviews.length > 0,
+              onGo: () => go('recap'),
+            }),
+            h(TodayTask, {
+              icon: 'cards', count: cardsDue,
+              title: cardsDue > 0 ? `单词卡 ${cardsDue} 张到期` : '单词卡',
+              hint: '空格翻面，1–4 评分；到期卡清完再学新卡',
+              clearText: '到期单词卡已清空',
+              minutes: cardsDue * 0.15, action: '去复习',
+              onGo: () => go('review'),
+            }),
+            h(TodayTask, {
+              icon: 'notebook', count: mistakeCount,
+              title: mistakeCount > 0 ? `错题回炉 ${Math.min(mistakeCount, 5)} 道` : '错题回炉',
+              hint: `错题本里还有 ${mistakeCount} 道；每天重做几道，弄懂错因再「已掌握」`,
+              clearText: '错题本是空的',
+              minutes: Math.min(mistakeCount, 5), action: '去重做',
+              onGo: () => go('mistakes'),
+            }),
+            target !== null
+              ? h(TodayTask, {
+                icon: 'book', count: nextStage === null ? 0 : 1,
+                title: `新课：第 ${target.id} 课 ${String(target.titleEn ?? '').trim()}`,
+                hint: nextStage !== null
+                  ? `闭环 ${loop.doneCount}/${loop.plan.length} · 下一步「${nextStage.label}」：${nextStage.goal}`
+                  : '',
+                clearText: `第 ${target.id} 课已走完闭环`,
+                minutes: remainingMinutes, action: loop.doneCount > 0 ? '继续' : '开始', primary: reviews.length === 0,
+                onGo: () => openLesson(target.id, `loop:${loop.next}`),
+              })
+              : null),
+          target !== null
+            ? h('div', { className: 'nce-today-minimal' },
+              h('span', null, h('b', null, '今天状态不好？'), ` 只做 2 分钟版本：${minimal === 'listen' ? '盲听' : '听写'}第 ${target.id} 课一遍。做了就算今天没断。`),
+              h(Btn, { kind: 'ghost', size: 'sm', icon: 'headphones', onClick: () => openLesson(target.id, `loop:${minimal}`) }, '2 分钟版本'))
+            : null,
+          unscheduled.length > 0
+            ? h('div', { className: 'nce-today-enroll' },
+              h('span', null, `你之前学完的 ${unscheduled.length} 课还没有进入「课文回顾」。加入后每天最多排 2 课，避免一次堆太多。`),
+              h(Btn, {
+                kind: 'soft', size: 'sm', icon: 'plus', disabled: enrolling,
+                onClick: () => {
+                  setEnrolling(true)
+                  enrollLessons(unscheduled).catch(() => {}).finally(() => setEnrolling(false))
+                },
+              }, '加入回顾'))
+            : null)),
+
+      h('div', { className: 'nce-today-col' },
+        h(Section, { title: '习惯锚点', hint: '执行意图：把学习绑在固定场景上' }, h(TodayAnchor, { goal, key: `${goal.cue}|${goal.action}|${goal.weeklyDays}` })),
+        h(Section, { title: '本周', hint: `目标每周 ${goal.weeklyDays} 天` },
+          h('div', { className: 'nce-today-week' }, week.map((day) => h('div', {
+            key: day.key,
+            className: cx('nce-today-day', day.active && 'is-active', day.today && 'is-today', day.future && 'is-future'),
+          },
+          h('span', { className: 'nce-today-day-mark' }, day.active ? Icon('check', 12) : null),
+          h('span', { className: 'nce-today-day-label' }, day.label)))),
+          h(TodayChain, { columns: chainCalendar(active, now, TODAY_WEEKS) })),
+        h(Section, { title: '全书进度', hint: `阶段 ${phase.index}「${phase.label}」重点：${phase.focus}` },
+          h('div', { className: 'nce-today-book' },
+            h(Bar, { value: forecast.done, total }),
+            h('div', { className: 'nce-today-book-line' },
+              h('span', null, `已学完 ${forecast.done} 课，剩 ${forecast.remaining} 课`),
+              h('span', null, forecast.perWeek > 0 ? `近两周 ${forecast.perWeek} 课/周` : '新 1 正常节奏：每周 5 次、2–4 个月学完')))))),
+
+    h('section', { className: 'nce-today-why' },
+      h('button', {
+        type: 'button',
+        className: 'nce-today-why-toggle',
+        'aria-expanded': showWhy,
+        onClick: () => {
+          writeUiFlag('today-why', !showWhy)
+          setShowWhy(!showWhy)
+        },
+      }, Icon('info', 14), h('span', null, '为什么这样安排？这套流程背后的学习方法'), Icon('chevronDown', 14)),
+      showWhy
+        ? h('ul', { className: 'nce-today-why-list' }, STUDY_PRINCIPLES.map((item) => h('li', { key: item.title },
+          h('b', null, item.title),
+          h('span', null, item.text),
+          h('em', null, item.source))))
+        : null))
+}
+
+addCss(`
+  .nce-today { display: flex; flex-direction: column; gap: 16px; }
+  .nce-today-hero {
+    display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; flex-wrap: wrap;
+    padding: 22px 24px; border-radius: 18px;
+    background:
+      radial-gradient(110% 150% at 100% 0%, color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 12%, transparent) 0%, transparent 58%),
+      var(--dsw-alias-bg-layer-1, rgba(127,127,127,.04));
+  }
+  .nce-today-hero-main { flex: 1 1 320px; min-width: 0; }
+  .nce-today-eyebrow { font-size: 10.5px; font-weight: 650; letter-spacing: .12em; color: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-today-title { margin: 6px 0 0; font-size: 24px; font-weight: 700; letter-spacing: -.01em; }
+  .nce-today-sub { margin: 6px 0 0; font-size: 13px; line-height: 1.7; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-today-hero-stats { display: flex; gap: 22px; flex-wrap: wrap; }
+  .nce-today-banner {
+    display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 12px;
+    font-size: 12.5px; line-height: 1.6; color: #9a5b00; background: rgba(214, 158, 46, .13);
+  }
+  .nce-today-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 18px; align-items: start; }
+  .nce-today-col { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+
+  .nce-today-tasks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .nce-today-task {
+    display: flex; align-items: center; gap: 12px; padding: 13px 14px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.2)); border-radius: 13px;
+    background: var(--dsw-alias-bg-base, #fff);
+  }
+  .nce-today-task.is-primary {
+    border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 40%, transparent);
+    box-shadow: 0 6px 18px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 10%, transparent);
+  }
+  .nce-today-task.is-clear { background: transparent; border-style: dashed; }
+  .nce-today-task-icon {
+    flex: none; width: 32px; height: 32px; border-radius: 10px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--dsw-alias-brand-primary, #4c8dff);
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 10%, transparent);
+  }
+  .nce-today-task.is-clear .nce-today-task-icon {
+    color: var(--dsw-alias-state-success-primary, #2e9e5b);
+    background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2e9e5b) 10%, transparent);
+  }
+  .nce-today-task-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .nce-today-task-title { font-size: 13.5px; font-weight: 650; }
+  .nce-today-task.is-clear .nce-today-task-title { color: var(--dsw-alias-label-secondary, #8a8f98); font-weight: 550; }
+  .nce-today-task-hint { font-size: 11.5px; line-height: 1.55; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-today-task-min { flex: none; font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); font-variant-numeric: tabular-nums; }
+  .nce-today-minimal, .nce-today-enroll {
+    display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 11px 14px; border-radius: 12px;
+    font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-secondary, #8a8f98);
+    background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.05));
+  }
+  .nce-today-minimal > span, .nce-today-enroll > span { flex: 1; min-width: 0; }
+  .nce-today-minimal b { color: var(--dsw-alias-label-primary, #1f2328); }
+
+  .nce-today-anchor {
+    display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border-radius: 13px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.2));
+  }
+  .nce-today-anchor:not(.is-editing) { flex-direction: row; align-items: center; }
+  .nce-today-anchor-text { flex: 1; font-size: 14px; line-height: 1.7; }
+  .nce-today-anchor-text b { margin: 0 4px; padding: 1px 7px; border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 10%, transparent); }
+  .nce-today-anchor-lead { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-today-anchor-form { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; }
+  .nce-today-anchor-form input, .nce-today-anchor-form select {
+    flex: 1 1 120px; min-width: 0; height: 30px; padding: 0 9px; border-radius: 8px; font: inherit; font-size: 13px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.3));
+    background: var(--dsw-alias-bg-base, #fff); color: var(--dsw-alias-label-primary, #1f2328);
+  }
+  .nce-today-anchor-form select { flex: none; }
+  .nce-today-anchor-note { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-today-anchor-actions { display: flex; gap: 6px; }
+
+  .nce-today-week { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 6px; }
+  .nce-today-day { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .nce-today-day-mark {
+    width: 28px; height: 28px; border-radius: 50%;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1.5px dashed var(--dsw-alias-border-l2, rgba(127,127,127,.4));
+  }
+  .nce-today-day.is-active .nce-today-day-mark {
+    border: 0; color: var(--dsw-alias-bg-base, #fff); background: var(--dsw-alias-state-success-primary, #2e9e5b);
+  }
+  .nce-today-day.is-today .nce-today-day-mark { border-color: var(--dsw-alias-brand-primary, #4c8dff); border-style: solid; }
+  .nce-today-day.is-future { opacity: .45; }
+  .nce-today-day-label { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-today-chain { display: flex; gap: 3px; margin-top: 14px; overflow: hidden; }
+  .nce-today-chain-col { display: flex; flex-direction: column; gap: 3px; }
+  .nce-today-chain-cell { width: 11px; height: 11px; border-radius: 3px; background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.13)); }
+  .nce-today-chain-cell.is-active { background: var(--dsw-alias-state-success-primary, #2e9e5b); }
+  .nce-today-chain-cell.is-future { background: transparent; }
+  .nce-today-chain-cell.is-today { outline: 1.5px solid var(--dsw-alias-brand-primary, #4c8dff); outline-offset: 1px; }
+
+  .nce-today-book { display: flex; flex-direction: column; gap: 8px; }
+  .nce-today-book-line { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+
+  .nce-today-why { border-top: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.16)); padding-top: 10px; }
+  .nce-today-why-toggle {
+    display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 2px;
+    border: 0; background: transparent; cursor: pointer; font: inherit; font-size: 12.5px; font-weight: 600;
+    color: var(--dsw-alias-label-secondary, #8a8f98); text-align: left;
+  }
+  .nce-today-why-toggle .nce-icon:last-child { margin-left: auto; transition: transform .15s ease; }
+  .nce-today-why-toggle[aria-expanded="true"] .nce-icon:last-child { transform: rotate(180deg); }
+  .nce-today-why-list { list-style: none; margin: 6px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .nce-today-why-list li {
+    display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border-radius: 12px;
+    background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.045)); font-size: 12px; line-height: 1.65;
+  }
+  .nce-today-why-list b { font-size: 13px; }
+  .nce-today-why-list em { font-style: normal; font-size: 10.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+
+  @container (max-width: 820px) {
+    .nce-today-grid { grid-template-columns: minmax(0, 1fr); }
+    .nce-today-task { flex-wrap: wrap; }
+    .nce-today-task-min { margin-left: 44px; }
+  }
+`)
+
+  // ---------------------------------------------------------------------
+  // 46-recap.js
+  // ---------------------------------------------------------------------
+// Layer: 46 recap — depends on: 00–07 foundation, 12-study-domain (review queue/ladder), 34 (drills).
+// 课文回顾: spaced review of whole lessons. Each due lesson is a 3–5 minute
+// retrieval round — blind-listen once, rebuild three lines from memory, then
+// rate how it went; the rating moves the lesson along its 1/3/7/14/30/60-day ladder.
+
+const RECAP_LINES = 3
+
+/** Three lines that stay the same for a lesson on a given day (stable across remounts). */
+function recapPick(items, lessonId, day) {
+  const seed = `${day}:${lessonId}`
+  const scored = items.map((item, index) => {
+    let hash = 0
+    for (const char of `${seed}:${index}`) hash = (hash * 31 + char.charCodeAt(0)) >>> 0
+    return { item, hash }
+  })
+  return scored.sort((left, right) => left.hash - right.hash).slice(0, RECAP_LINES).map((entry) => entry.item)
+}
+
+function RecapSession(props) {
+  const lessonId = props.lessonId
+  const { rateLessonReview, progress, openLesson } = useNce()
+  const lessonState = useLesson(lessonId)
+  const lesson = lessonState.data !== null && Number(lessonState.data?.id) === lessonId ? lessonState.data : null
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(null)
+  const [drillScore, setDrillScore] = useState(null)
+  const today = dayKey(new Date())
+  const review = lessonStudyOf(progress, lessonId).review
+
+  useEffect(() => {
+    setDrillScore(null)
+    setError(null)
+  }, [lessonId])
+
+  if (lesson === null) {
+    return lessonState.error !== null
+      ? h(DatasetErrorBox, { error: lessonState.error, title: '课程加载失败', onRetry: lessonState.reload })
+      : h(Loading, { text: `正在打开第 ${lessonId} 课…` })
+  }
+
+  const items = studySentences(lesson)
+  const withZh = items.filter((item) => item.zh !== '')
+  const mode = lessonId % 2 === 1 && withZh.length > 0 ? 'backtrans' : 'dictation'
+  const picked = recapPick(mode === 'backtrans' ? withZh : items, lessonId, today)
+  const rung = Math.min(Number(review?.step) || 0, LESSON_REVIEW_LADDER.length - 1)
+
+  const rate = (rating) => {
+    setPending(true)
+    setError(null)
+    rateLessonReview(lessonId, rating)
+      .then(() => {
+        writeDrill(`recap-${mode}:${lessonId}:${today}`, null)
+        props.onRated()
+      })
+      .catch(setError)
+      .finally(() => setPending(false))
+  }
+
+  const suggested = drillScore === null ? '' : drillScore >= 95 ? 'easy' : drillScore >= 80 ? 'good' : drillScore >= 55 ? 'hard' : 'again'
+
+  return h('div', { className: 'nce-recap-session' },
+    h('header', { className: 'nce-recap-head' },
+      h('div', null,
+        h('div', { className: 'nce-recap-eyebrow' }, `第 ${rung + 1} 次回顾 · 间隔阶梯 ${LESSON_REVIEW_LADDER.join(' → ')} 天`),
+        h('h2', { className: 'nce-recap-title' }, `第 ${lessonId} 课 `, h('span', { className: 'nce-en' }, String(lesson.titleEn ?? '').trim())),
+        String(lesson.titleZh ?? '').trim() !== '' ? h('div', { className: 'nce-recap-zh' }, lesson.titleZh) : null),
+      h(Btn, { kind: 'quiet', size: 'sm', icon: 'book', onClick: () => openLesson(lessonId) }, '打开整课')),
+    h('div', { className: 'nce-recap-step' },
+      h('div', { className: 'nce-recap-step-title' }, h('span', null, '1'), '盲听一遍，不看原文'),
+      h(ListenDrill, { lessonId, items, draftKey: `recap-listen:${lessonId}:${today}`, compact: true })),
+    h('div', { className: 'nce-recap-step' },
+      h('div', { className: 'nce-recap-step-title' }, h('span', null, '2'),
+        mode === 'backtrans' ? `从记忆里回译 ${picked.length} 句` : `听写 ${picked.length} 句`),
+      h(SentenceDrill, {
+        lessonId, mode, items: picked, draftKey: `recap-${mode}:${lessonId}:${today}`,
+        finishLabel: '看看给自己打几分',
+        onFinish: (score) => setDrillScore(score),
+      })),
+    h('div', { className: 'nce-recap-step' },
+      h('div', { className: 'nce-recap-step-title' }, h('span', null, '3'), '这一课还记得多少？'),
+      drillScore !== null ? h('p', { className: 'nce-recap-suggest' }, `本轮 ${drillScore}%，建议选「${LESSON_REVIEW_RATINGS.find((item) => item.id === suggested)?.label ?? ''}」。`) : null,
+      error !== null ? h(ErrorBox, { error, title: '评分没有保存' }) : null,
+      h('div', { className: 'nce-recap-rates' }, LESSON_REVIEW_RATINGS.map((item) => h('button', {
+        key: item.id,
+        type: 'button',
+        disabled: pending,
+        className: cx('nce-recap-rate', `is-${item.id}`, suggested === item.id && 'is-suggested'),
+        onClick: () => rate(item.id),
+      }, h('b', null, item.label), h('span', null, item.hint))))))
+}
+
+function RecapPage() {
+  const { progress, go } = useNce()
+  const [doneCount, setDoneCount] = useState(0)
+  const queue = lessonReviewQueue(progress, Date.now())
+
+  if (progress === null) return h('div', { className: 'nce-wrap' }, h(Loading, { text: '正在读取回顾队列…' }))
+
+  return h('div', { className: 'nce-wrap nce-recap' },
+    h('div', { className: 'nce-recap-top' },
+      h(Btn, { kind: 'quiet', size: 'sm', icon: 'arrowLeft', onClick: () => go('today') }, '今日'),
+      h('span', { className: 'nce-recap-count' }, queue.length > 0 ? `还剩 ${queue.length} 课 · 已回顾 ${doneCount} 课` : `今天回顾了 ${doneCount} 课`)),
+    queue.length === 0
+      ? h(Empty, {
+        icon: 'check',
+        title: doneCount > 0 ? '今天的课文回顾完成了' : '现在没有到期的课文回顾',
+        text: '过关的课会在 1、3、7、14、30、60 天后回来找你。每次只要 3–5 分钟，比一次性重学一遍省力得多。',
+        action: h(Btn, { kind: 'primary', icon: 'home', onClick: () => go('today') }, '回到今日'),
+      })
+      : h(RecapSession, { key: queue[0].id, lessonId: queue[0].id, onRated: () => setDoneCount(doneCount + 1) }))
+}
+
+addCss(`
+  .nce-recap { display: flex; flex-direction: column; gap: 14px; max-width: 860px; }
+  .nce-recap-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .nce-recap-count { font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); font-variant-numeric: tabular-nums; }
+  .nce-recap-session { display: flex; flex-direction: column; gap: 14px; }
+  .nce-recap-head {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+    padding: 18px 20px; border-radius: 16px; background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,.045));
+  }
+  .nce-recap-eyebrow { font-size: 10.5px; font-weight: 650; letter-spacing: .06em; color: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-recap-title { margin: 6px 0 0; font-size: 20px; font-weight: 700; }
+  .nce-recap-zh { margin-top: 3px; font-size: 13px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-recap-step { display: flex; flex-direction: column; gap: 10px; }
+  .nce-recap-step-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 680; }
+  .nce-recap-step-title > span {
+    width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; color: var(--dsw-alias-bg-base, #fff); background: var(--dsw-alias-brand-primary, #4c8dff);
+  }
+  .nce-recap-suggest { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-recap-rates { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .nce-recap-rate {
+    display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 12px 8px;
+    border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.24)); border-radius: 12px;
+    background: var(--dsw-alias-bg-base, #fff); color: inherit; font: inherit; cursor: pointer;
+    transition: border-color .14s ease, transform .14s ease;
+  }
+  .nce-recap-rate:hover { transform: translateY(-1px); border-color: var(--dsw-alias-border-l2, rgba(127,127,127,.5)); }
+  .nce-recap-rate b { font-size: 14px; }
+  .nce-recap-rate span { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-recap-rate.is-again b { color: var(--dsw-alias-state-danger-primary, #d64545); }
+  .nce-recap-rate.is-hard b { color: #b7791f; }
+  .nce-recap-rate.is-good b { color: var(--dsw-alias-state-success-primary, #2e9e5b); }
+  .nce-recap-rate.is-easy b { color: var(--dsw-alias-brand-primary, #4c8dff); }
+  .nce-recap-rate.is-suggested { border-color: var(--dsw-alias-brand-primary, #4c8dff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 14%, transparent); }
+  @container (max-width: 560px) {
+    .nce-recap-rates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   }
 `)
 
@@ -9810,6 +12540,7 @@ function MistakesPage() {
       reference: entry.reference.join('\n'),
       verdict: entry.verdict,
       comment: entry.comment,
+      model: readPrefs().aiModel,
     })
       .then((result) => {
         const text = String(result?.text ?? '').trim()
@@ -10022,11 +12753,13 @@ addCss(`
 // Layer: 99 entry — depends on: every page fragment + 00/06 (store, CSS registry); ModuleLoader wrapper + slot registration.
 
 // ---------------------------------------------------------------------------
-// Entry: page map, panel chrome (three tabs + the voice menu), plugin body and
-// slot registration. Must stay last in build order.
+// Entry: page map, panel chrome (今日 + four library tabs + the voice menu),
+// plugin body and slot registration. Must stay last in build order.
 // ---------------------------------------------------------------------------
 
 const PAGES = {
+  today: TodayPage,
+  recap: RecapPage,
   home: HomePage,
   words: WordsPage,
   mistakes: MistakesPage,
@@ -10034,8 +12767,12 @@ const PAGES = {
   phonetics: PhoneticsPage,
 }
 
-/** Four top-level destinations; review lives inside 记忆卡. */
+/**
+ * 今日 is the front door (what to do now); the other four are where things live.
+ * Word review lives inside 记忆卡, lesson review (课文回顾) inside 今日.
+ */
 const NAV_ITEMS = [
+  { id: 'today', label: '今日', icon: 'target' },
   { id: 'home', label: '课程', icon: 'book' },
   { id: 'words', label: '记忆卡', icon: 'cards' },
   { id: 'mistakes', label: '错题本', icon: 'notebook' },
@@ -10043,15 +12780,18 @@ const NAV_ITEMS = [
 ]
 
 function navActive(page) {
+  if (page === 'recap') return 'today'
   if (page === 'review') return 'words'
   if (page === 'lesson') return 'home'
   return page
 }
 
 function Subnav() {
-  const { nav, go } = useNce()
+  const { nav, go, progress } = useNce()
   const mistakeCount = useMistakeCount()
+  const recapCount = lessonReviewQueue(progress, Date.now()).length
   const active = navActive(nav.page)
+  const badgeOf = (id) => (id === 'mistakes' ? mistakeCount : id === 'today' ? recapCount : 0)
   return h('div', { className: 'nce-subnav' },
     h('div', { className: 'nce-subnav-brand' },
       h('span', { className: 'nce-subnav-title' }, 'NCE'),
@@ -10064,10 +12804,11 @@ function Subnav() {
     },
     Icon(item.icon, 16),
     h('span', null, item.label),
-    item.id === 'mistakes' && mistakeCount > 0
-      ? h('span', { className: 'nce-subnav-tab-count' }, mistakeCount > 99 ? '99+' : String(mistakeCount))
+    badgeOf(item.id) > 0
+      ? h('span', { className: 'nce-subnav-tab-count' }, badgeOf(item.id) > 99 ? '99+' : String(badgeOf(item.id)))
       : null)),
     h('div', { className: 'nce-subnav-spacer' }),
+    h(AiModelMenu),
     h(VoiceMenu))
 }
 
@@ -10077,7 +12818,7 @@ function Shell() {
   // Each top-level page keeps its own offset across panel unmounts (and page
   // switches); the course page scrolls its own panes instead (see 40-home).
   useScrollMemory(scrollRef, `page:${nav.page}`)
-  const Page = PAGES[nav.page] ?? HomePage
+  const Page = PAGES[nav.page] ?? TodayPage
   return h('div', { className: 'nce-root' },
     h(Subnav),
     h('div', { className: cx('nce-scroll', nav.page === 'home' && 'nce-scroll-locked'), ref: scrollRef }, h(Page)))

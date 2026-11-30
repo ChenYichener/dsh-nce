@@ -36,6 +36,27 @@ textbook files to supply, no build step.
 
 ## Features
 
+> Since v0.2 the panel is organised around *what you do* rather than *what content exists*: it tells you what to do
+> today, walks you through each lesson until you own it, and brings finished lessons back on a spaced schedule.
+> The research behind it (spacing, retrieval practice, listening first, implementation intentions…) is in
+> [docs/LEARNING-SYSTEM.md](docs/LEARNING-SYSTEM.md).
+
+### Today (default page)
+
+- Today's tasks in order — **lesson reviews → due word cards → mistakes → new lesson** — with time estimates; the new
+  lesson opens at the next step of its loop.
+- A **2-minute version** for bad days, a "never miss twice" nudge, a when-then **habit anchor** with a weekly goal,
+  this week's check-ins, a 16-week chain and a finish-date forecast from the last two weeks' pace.
+
+### Study loop (per lesson)
+
+- Blind listening → dictation → intensive reading → shadowing → back-translation → exercises, each with what to do,
+  why, and a pass line; even (drill) lessons run dictation → reading → exercises only.
+- Dictation and back-translation are diffed word by word (case, punctuation and common contractions ignored);
+  misspelled words go to flashcards in one click. Shadowing records your take next to the original voice.
+- Finishing the loop marks the lesson done and schedules **lesson reviews** at 1 → 3 → 7 → 14 → 30 → 60 days
+  (listen once, rebuild 3 lines from memory, self-rate). The old one-page lesson stays as the "reference" mode.
+
 ### Course browser
 
 - Split view: a persistent 144-lesson list on the left and the selected lesson on the
@@ -171,16 +192,17 @@ the plugin itself is code-only and keeps working with your own dataset.
 
 ## Usage
 
-Open **NCE** in the DSH sidebar. Four destinations: `课程` (Course) / `记忆卡`
-(Flashcards) / `错题本` (Mistakes) / `音标&自然拼读` (IPA & phonics), plus a `声音`
-(Voice) menu in the top right.
+Open **NCE** in the DSH sidebar. Five destinations: `今日` (Today, the default) /
+`课程` (Course) / `记忆卡` (Flashcards) / `错题本` (Mistakes) / `音标&自然拼读` (IPA &
+phonics), plus a `声音` (Voice) menu in the top right.
 
 | Action | How |
 | --- | --- |
-| Open a lesson | Pick it in the left list; the right pane switches instantly |
-| Follow the lesson | Sticky anchor bar jumps between video / text / words / grammar / practice |
+| Start today's work | Open **今日**; each task links to the right step — lesson review, due cards, mistakes, or the next lesson |
+| Study a lesson | Open an unfinished lesson: the study loop walks blind listening → dictation → reading → shadowing → back-translation → exercises |
+| Browse a lesson | Finished lessons (or the reference switch) show the one-page view; the sticky anchor bar jumps between video / text / words / grammar / practice |
 | Expand the video | Click the video section header or the "Video" anchor (collapsed by default) |
-| Read aloud / change voice | Click a dialogue line or press `Enter` / `Space`; voice and speed live in the voice menu |
+| Read aloud / change voice | Click a dialogue line or press `Enter` / `Space`; human audio, TTS voice and speed live in the voice menu |
 | Mark progress | Lesson status in the list, or a section's "mark complete" switch |
 | Flashcards / paper | `Space` flips a card and `1`–`4` grade it; `Enter` / `Shift+Enter` move through paper blanks |
 

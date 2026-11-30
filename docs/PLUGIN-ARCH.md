@@ -7,10 +7,14 @@
 
 在 DeepSeek Harness 侧边栏里做一个「新概念英语 1」学习面板（名称 **NCE**）。
 
-- **信息架构（4 个入口）**：`课程 / 记忆卡 / 错题本 / 音标&自然拼读`，右上角固定「声音」菜单。
-  复习不占独立入口，从记忆卡到期提示、课程页欢迎卡「今日复习」或单课「去记忆卡」进入，属于记忆卡这条线（`nav.page` 仍有 `review`）。
+- **信息架构（5 个入口，按学习行为组织）**：`今日 / 课程 / 记忆卡 / 错题本 / 音标&自然拼读`，右上角固定「声音」菜单。
+  **今日**是默认首页（每天第一次打开自动落在这里）：按「课文回顾 → 单词卡 → 错题回炉 → 新课」排好当天任务，
+  附 2 分钟版本、习惯锚点、本周打卡与学习链、全书进度预测；课文回顾（`nav.page = 'recap'`）挂在今日下，
+  单词复习（`nav.page = 'review'`）挂在记忆卡下。方法论与设计依据见 `docs/LEARNING-SYSTEM.md`。
+- **单课 = 学习闭环 + 全课资料**：页头下切换。闭环按 盲听 → 听写 → 精读 → 跟读 → 回译 → 练习 一步步走（偶数课只有
+  听写 → 精读 → 练习），走完自动过关并排进课文回顾（1/3/7/14/30/60 天）；未过关的课默认进闭环，已过关的默认进资料。
 - **课程**：左侧常驻 144 课列表（搜索/分组/三态/3 个步骤小点）、右侧当前课详情。
-- **单课 = 一页式**：页头（上一课/下一课、课号与中英标题、只读状态徽章）→
+- **全课资料 = 一页式**：页头（上一课/下一课、课号与中英标题、只读状态徽章）→
   吸顶锚点条（视频/课文/单词/语法/练习）→ 视频（默认收起，点「展开视频」才挂载播放器）→ 课文 + 单词双栏 → 语法 → 练习（作业清单 + 课堂跟读 + 练习卷）。
   学习步骤只有 3 个（单词/语法/练习），由左侧课程列表的状态下拉框（选「已学习」= 三步全勾）和各区块的「标记完成」维护；
   课程状态只在左侧列表编辑，单课页头只展示。
@@ -180,9 +184,11 @@ export function apply(ctx) {
 | 08 | `08-styles.js` | 面板基础 CSS（宿主 token、box-sizing、滚动链） | 00 |
 | 09 | `09-pdf-export.js` | 独立浏览器 PDF 导出能力（IIFE，暴露 `window.PaperPdfExport` 等） | — |
 | 10 | `10-paper-engine.js` | **纯** 练习卷解析/判分引擎（无 React/DOM/网络） | — |
+| 13 | `generated/13-nce-audio.js` | 原声录音映射与逐句时间戳（`build-audio.mjs` 生成，勿手改） | — |
 | 14 | `generated/14-bilibili.js` | B 站分 P 映射（`build-bilibili.mjs` 生成，勿手改） | — |
 | 11 | `11-mistake-rows.js` | 纯错题视图 `PaperWrongRows`（判错/近似行 → 题干/答案/参考） | 10 |
 | 15 | `15-mistakes.js` | 错题本 localStorage 存储与同步 `mistakesList/mistakesSyncLesson/mistakesSyncPaper/mistakesRemove/mistakesClearLesson/useMistakeCount` | 00, 11 |
+| 16 | `16-audio-player.js` | 课文原声 MP3 播放层（整课/单句点读、倍速、进度、自动回退 TTS）`playLessonLine/playLessonQuestion/LessonAudioBar` | 00–07, 13 |
 | 30 | `30-paper-ui.js` | 练习卷 UI/草稿持久化/错题本同步/PDF 集成 `LessonExerciseTab` | 00–15 |
 | 31 | `31-flow-ui.js` | 练习区里的作业清单（localStorage 勾选）与课堂跟读 `LessonHomeworkChecklist/LessonPracticeBlocks` | 00–07 |
 | 32 | `32-lesson-tabs.js` | 单课内容区块：视频/课文/单词/语法（含对话行、笔记块）`LessonVideoSection/LessonTextSection/LessonWordsSection/LessonGrammarSection/LessonNoteBlock/LessonDialogueLine` + 锚点映射 `LessonAnchorOf` | 00–14 |
@@ -212,7 +218,8 @@ export function apply(ctx) {
 - 数据/持久化/API：`PREFS_KEY/NAV_KEY/DEFAULT_PREFS/readNav/writeNav/readPrefs/writePrefs/readScrollOffset/writeScrollOffset/readUiFlag/writeUiFlag/useScrollMemory/API_BASE/api`
 - 朗读/数据/Store：`playText/useSpeaking/useTtsInfo/useRemote/useIndex/useWordbank/usePhonetics/useLesson/NceProvider/useNce`
 - UI：`Icon/Btn/Chip/Section/Empty/Loading/ErrorBox/Stat/Bar/Speaker/VoiceMenu/Badge`
-- 领域数据/课程/页面：`BILIBILI_SOURCE/bilibiliEpisodes/bilibiliEmbedUrl/bilibiliPageUrl`、
+- 领域数据/课程/页面：`NCE_AUDIO_SOURCE/nceAudioTrack/playLessonLine/playLessonQuestion/LessonAudioBar`、
+  `BILIBILI_SOURCE/bilibiliEpisodes/bilibiliEmbedUrl/bilibiliPageUrl`、
   `PaperBuildModel/PaperEvaluate/PaperAiRows/PaperWrongRows/PaperReadState/LessonExerciseTab`、
   `mistakesList/mistakesRemove/mistakesSetExplain/mistakesSyncLesson/mistakesSyncPaper/mistakesClearLesson/useMistakeCount/MistakesPage`、
   `LessonAnchorOf/LessonVideoSection/LessonTextSection/LessonWordsSection/LessonGrammarSection`、
@@ -244,7 +251,7 @@ export function apply(ctx) {
 - 课后作业勾选：`localStorage['dsh-nce/homework/v1/lesson-<id>']`（任务序号数组）。
 - 偏好：`localStorage['dsh-nce/prefs/v1']`（音色/速度/自动朗读/每日新词上限）。
 - 进度只走 `useNce()` 暴露的方法（乐观更新 + `lesson/status`、`review/grade` 落盘），组件不直接改 state。
-- 朗读链：翻译插件 `/dsh-translate/api/tts` → `/dsh-nce/api/tts`（macOS `say`）→ 浏览器 Web Speech；
+- 朗读链：奇数课课文/盲听/听写/跟读/语法注释原句优先播放内置 `nce.hoothin.com` 原声 MP3；单词/短语/48 音标与最小对立对优先播放有道词典真人 MP3（支持美音/英音切换）；上述均可在「声音」菜单一键开关，离线或未命中自动回退 翻译插件 `/dsh-translate/api/tts` → `/dsh-nce/api/tts`（macOS `say`）→ 浏览器 Web Speech；
   音色列表来自翻译插件 `/dsh-translate/api/info`，插件停用时用 `FALLBACK_VOICES`。
 
 ### 4.6 UI 纪律
@@ -262,7 +269,7 @@ export function apply(ctx) {
   生成前三份，`build-phonetics.mjs` 生成音标页（内容手写在该脚本内）；运行时不联网。
 - 学习数据：`~/.dsh/dsh-nce/nce.sqlite`（WAL），旧 `progress.json` 首次自动迁移，`node:sqlite` 不可用时回退 JSON。
   详见 `docs/PERSISTENCE.md`。
-- 可再生成片段：`generated/14-bilibili.js`（`npm run build:bilibili`，默认走线上分 P API，`--from` 用离线 JSON）。
+- 可再生成片段：`generated/13-nce-audio.js`（`npm run build:audio`，从 `nce.hoothin.com` 同步 72 课 MP3 与 LRC 对齐时间戳）、`generated/14-bilibili.js`（`npm run build:bilibili`，默认走线上分 P API，`--from` 用离线 JSON）。
 - 课程视频链接由用户保存到 progress（`video/save`），不写进数据文件。
 
 ## 6. 架构护栏与验证

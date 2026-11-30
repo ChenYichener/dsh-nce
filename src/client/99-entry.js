@@ -1,11 +1,13 @@
 // Layer: 99 entry — depends on: every page fragment + 00/06 (store, CSS registry); ModuleLoader wrapper + slot registration.
 
 // ---------------------------------------------------------------------------
-// Entry: page map, panel chrome (three tabs + the voice menu), plugin body and
-// slot registration. Must stay last in build order.
+// Entry: page map, panel chrome (今日 + four library tabs + the voice menu),
+// plugin body and slot registration. Must stay last in build order.
 // ---------------------------------------------------------------------------
 
 const PAGES = {
+  today: TodayPage,
+  recap: RecapPage,
   home: HomePage,
   words: WordsPage,
   mistakes: MistakesPage,
@@ -13,8 +15,12 @@ const PAGES = {
   phonetics: PhoneticsPage,
 }
 
-/** Four top-level destinations; review lives inside 记忆卡. */
+/**
+ * 今日 is the front door (what to do now); the other four are where things live.
+ * Word review lives inside 记忆卡, lesson review (课文回顾) inside 今日.
+ */
 const NAV_ITEMS = [
+  { id: 'today', label: '今日', icon: 'target' },
   { id: 'home', label: '课程', icon: 'book' },
   { id: 'words', label: '记忆卡', icon: 'cards' },
   { id: 'mistakes', label: '错题本', icon: 'notebook' },
@@ -22,15 +28,18 @@ const NAV_ITEMS = [
 ]
 
 function navActive(page) {
+  if (page === 'recap') return 'today'
   if (page === 'review') return 'words'
   if (page === 'lesson') return 'home'
   return page
 }
 
 function Subnav() {
-  const { nav, go } = useNce()
+  const { nav, go, progress } = useNce()
   const mistakeCount = useMistakeCount()
+  const recapCount = lessonReviewQueue(progress, Date.now()).length
   const active = navActive(nav.page)
+  const badgeOf = (id) => (id === 'mistakes' ? mistakeCount : id === 'today' ? recapCount : 0)
   return h('div', { className: 'nce-subnav' },
     h('div', { className: 'nce-subnav-brand' },
       h('span', { className: 'nce-subnav-title' }, 'NCE'),
@@ -43,10 +52,11 @@ function Subnav() {
     },
     Icon(item.icon, 16),
     h('span', null, item.label),
-    item.id === 'mistakes' && mistakeCount > 0
-      ? h('span', { className: 'nce-subnav-tab-count' }, mistakeCount > 99 ? '99+' : String(mistakeCount))
+    badgeOf(item.id) > 0
+      ? h('span', { className: 'nce-subnav-tab-count' }, badgeOf(item.id) > 99 ? '99+' : String(badgeOf(item.id)))
       : null)),
     h('div', { className: 'nce-subnav-spacer' }),
+    h(AiModelMenu),
     h(VoiceMenu))
 }
 
@@ -56,7 +66,7 @@ function Shell() {
   // Each top-level page keeps its own offset across panel unmounts (and page
   // switches); the course page scrolls its own panes instead (see 40-home).
   useScrollMemory(scrollRef, `page:${nav.page}`)
-  const Page = PAGES[nav.page] ?? HomePage
+  const Page = PAGES[nav.page] ?? TodayPage
   return h('div', { className: 'nce-root' },
     h(Subnav),
     h('div', { className: cx('nce-scroll', nav.page === 'home' && 'nce-scroll-locked'), ref: scrollRef }, h(Page)))

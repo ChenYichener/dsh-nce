@@ -206,6 +206,8 @@ addCss(`
   .nce-voice-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
   .nce-voice-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 11px; }
   .nce-voice-note { font-size: 10.5px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-ai-model-note { margin: 9px 0 0; font-size: 11px; line-height: 1.6; color: var(--dsw-alias-label-secondary, #8a8f98); }
+  .nce-ai-model-note.is-error { color: var(--dsw-alias-state-danger-primary, #d64545); }
 
   @media (max-width: 720px) {
     .nce-wrap { padding: 14px 14px 48px; }

@@ -111,6 +111,8 @@ function readProgressDb(database) {
   progress.updatedAt = updated === undefined ? 0 : Number(updated.value) || 0
   const dismissed = database.prepare("SELECT value FROM meta WHERE key = 'translate_dismissed'").get()
   progress.translateDismissed = dismissed === undefined ? {} : safeJson(dismissed.value, {})
+  const study = database.prepare("SELECT value FROM meta WHERE key = 'study'").get()
+  progress.study = study === undefined ? null : safeJson(study.value, null)
   return normalizeProgress(progress)
 }
 
@@ -153,6 +155,7 @@ function writeProgressDb(database, progress) {
     upsertMeta.run('updated_at', String(progress.updatedAt ?? Date.now()))
     upsertMeta.run('schema_version', String(DB_SCHEMA_VERSION))
     upsertMeta.run('translate_dismissed', JSON.stringify(progress.translateDismissed ?? {}))
+    upsertMeta.run('study', JSON.stringify(progress.study ?? {}))
     database.exec('COMMIT')
   } catch (error) {
     try {
@@ -345,7 +348,7 @@ export function createProgressRepository(config) {
   async function reset() {
     if (db === null || storageMode !== 'sqlite') return false
     try {
-      db.exec('BEGIN; DELETE FROM lessons; DELETE FROM words; DELETE FROM videos; DELETE FROM daily_history; DELETE FROM reviews; DELETE FROM translation_cards; COMMIT;')
+      db.exec("BEGIN; DELETE FROM lessons; DELETE FROM words; DELETE FROM videos; DELETE FROM daily_history; DELETE FROM reviews; DELETE FROM translation_cards; DELETE FROM meta WHERE key = 'study'; COMMIT;")
       db.prepare("INSERT INTO streak (singleton, last_day, days, total_days) VALUES (1, '', 0, 0) ON CONFLICT(singleton) DO UPDATE SET last_day = '', days = 0, total_days = 0").run()
       db.prepare("INSERT INTO meta (key, value) VALUES ('updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(Date.now()))
       return true

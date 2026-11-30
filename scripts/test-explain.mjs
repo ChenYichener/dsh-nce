@@ -239,7 +239,7 @@ function equal(name, actual, expected) {
 
   const noModel = await call(mount(makeCtx(null)), 'paper/explain', { ...payload, prompt: 'no model question' })
   equal('route: no default model is 503', noModel.status, 503)
-  check('route: 503 explains the missing model', String(noModel.json?.error ?? '').includes('默认模型'))
+  check('route: 503 explains the missing model', String(noModel.json?.error ?? '').includes('没有可用的 AI 模型'))
 
   const emptyReply = await call(mount(makeCtx(modelReply(null))), 'paper/explain', { ...payload, prompt: 'empty reply question' })
   equal('route: empty model reply is 502', emptyReply.status, 502)

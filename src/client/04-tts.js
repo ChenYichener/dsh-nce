@@ -5,6 +5,7 @@
 
 /** The translation plugin hosts the same Edge neural / macOS voices we use. */
 const TRANSLATE_API = '/dsh-translate/api'
+const DICT_AUDIO_ORIGIN = 'https://dict.youdao.com/dictvoice'
 const VOICE_PREVIEW_TEXT = 'This is how your English will sound.'
 /** Same labels and order as the translation panel. */
 const SPEECH_RATE_OPTIONS = [
@@ -93,8 +94,57 @@ async function fetchAudioUrl(text, voice, rate) {
 
 const audioState = { playing: false, text: '' }
 const audioListeners = new Set()
+const audioStoppers = new Set()
 const audioCache = new Map()
+const dictAudioFailed = new Set()
 let audioElement = null
+let speechSeq = 0
+
+/** Allow higher-layer audio engines (e.g. NCE original MP3) to stop cleanly when TTS starts. */
+function registerAudioStopper(stopper) {
+  if (typeof stopper === 'function') audioStoppers.add(stopper)
+}
+
+/** Single words, short phrases and abbreviations (e.g. "handbag", "air hostess", "the U.S.") fit human dictionary audio. */
+function isDictAudioEligible(text) {
+  const value = String(text ?? '').trim()
+  if (value === '' || value.length > 36) return false
+  if (/[?!,:;()[\]"]/.test(value)) return false
+  if (!/^[A-Za-z][A-Za-z0-9'.\- ]*$/.test(value)) return false
+  const words = value.split(/\s+/).filter(Boolean)
+  return words.length >= 1 && words.length <= 3
+}
+
+function dictAudioUrl(word, accent) {
+  const type = accent === 'uk' ? 1 : 2
+  return `${DICT_AUDIO_ORIGIN}?audio=${encodeURIComponent(word)}&type=${type}`
+}
+
+function playDictAudioUrl(url, displayText, playbackRate, seq) {
+  if (typeof Audio === 'undefined') return Promise.resolve(false)
+  const element = audioElementOf()
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (ok) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      element.removeEventListener('error', onFail)
+      resolve(ok)
+    }
+    const onFail = () => finish(false)
+    const timer = setTimeout(() => finish(false), 6000)
+    element.addEventListener('error', onFail)
+    element.src = url
+    try {
+      element.playbackRate = playbackRate
+    } catch {
+      // Best effort.
+    }
+    setAudioState(true, displayText)
+    element.play().then(() => finish(speechSeq === seq)).catch(() => finish(false))
+  })
+}
 
 function emitAudio() {
   const snapshot = { playing: audioState.playing, text: audioState.text }
@@ -123,7 +173,17 @@ function audioElementOf() {
   return element
 }
 
-function stopSpeech() {
+function stopSpeech(options) {
+  speechSeq += 1
+  if (options?.keepExternal !== true) {
+    for (const stopper of audioStoppers) {
+      try {
+        stopper()
+      } catch {
+        // Keep the rest of teardown alive.
+      }
+    }
+  }
   if (typeof window !== 'undefined' && window.speechSynthesis !== undefined) {
     try {
       window.speechSynthesis.cancel()
@@ -161,9 +221,11 @@ function speakWithBrowser(text) {
 }
 
 /**
- * Speak one English word/sentence through the same voice pipeline as the
- * translation panel (Edge neural voices, macOS voices as fallback); the Web
- * Speech API is only used when both hosts are unavailable.
+ * Speak one English word/sentence:
+ * - Words / short phrases (1–3 words) use real human dictionary MP3 audio when
+ *   `useOriginalAudio` is enabled, falling back automatically if offline;
+ * - Sentences and fallbacks run through the shared translation-plugin Edge /
+ *   macOS TTS pipeline, with browser Web Speech as the last resort.
  */
 async function playText(text, options) {
   const value = String(text ?? '').trim()
@@ -172,12 +234,25 @@ async function playText(text, options) {
   const prefs = readPrefs()
   const rate = options?.rate ?? prefs.rate
   const voice = options?.voice ?? prefs.voice
-  const cacheKey = `${voice}\u0000${rate}\u0000${trimmed}`
   stopSpeech()
+  const seq = speechSeq
+
+  if (prefs.useOriginalAudio !== false && options?.forceTts !== true && isDictAudioEligible(trimmed)) {
+    const accent = prefs.dictAccent === 'uk' ? 'uk' : 'us'
+    const dictKey = `${accent}\u0000${trimmed.toLowerCase()}`
+    if (!dictAudioFailed.has(dictKey)) {
+      const ok = await playDictAudioUrl(dictAudioUrl(trimmed, accent), trimmed, rate <= 105 ? 0.85 : 1, seq)
+      if (ok || speechSeq !== seq) return
+      if (dictAudioFailed.size < 200) dictAudioFailed.add(dictKey)
+    }
+  }
+
+  const cacheKey = `${voice}\u0000${rate}\u0000${trimmed}`
   try {
     let url = audioCache.get(cacheKey)
     if (url === undefined) {
       url = await fetchAudioUrl(trimmed, voice, rate)
+      if (speechSeq !== seq) return
       if (url === null) throw new Error('tts unavailable')
       if (audioCache.size >= 120) {
         const first = audioCache.keys().next().value
@@ -191,14 +266,21 @@ async function playText(text, options) {
       }
       audioCache.set(cacheKey, url)
     }
+    if (speechSeq !== seq) return
     const element = audioElementOf()
     element.src = url
+    try {
+      element.playbackRate = 1
+    } catch {
+      // Best effort.
+    }
     setAudioState(true, trimmed)
     await element.play().catch(() => {
       setAudioState(false, '')
       throw new Error('playback blocked')
     })
   } catch (error) {
+    if (speechSeq !== seq) return
     if (!speakWithBrowser(trimmed)) setAudioState(false, '')
     else if (isAbortError(error)) setAudioState(false, '')
   }

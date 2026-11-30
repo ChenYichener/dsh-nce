@@ -1,7 +1,9 @@
 // Layer: 33 lesson-page — depends on: 00-platform, 01-domain, 05-data (`useIndex`/`useLesson`),
 // 06-store (`useNce`), 07-ui and the 30/31/32 fragments (paper, homework/practice blocks, sections).
-// The lesson detail page shell: one continuous page (header → anchor bar → 视频 → 课文 + 单词
-// → 语法 → 练习 → 结束), replacing the old stage bar + tabs.
+// The lesson detail page shell. Two modes under one header:
+//   - 学习闭环 (`props.renderFlow`, from 35-study-flow): the guided stage-by-stage loop
+//   - 全课资料: one continuous page (anchor bar → 视频 → 课文 + 单词 → 语法 → 练习)
+// Unfinished lessons open in the loop; finished ones open as reference.
 
 // ---------------------------------------------------------------------------
 // Page chrome: anchor bar, section wrapper and the per-step tick
@@ -61,8 +63,32 @@ function LessonStepToggle(props) {
 // Page
 // ---------------------------------------------------------------------------
 
+/** Which mode a lesson opens in: an explicit choice wins, otherwise unfinished lessons get the loop. */
+function lessonModeOf(lessonId, mastered) {
+  if (readUiFlag(`lesson-flow:${lessonId}`)) return 'flow'
+  if (readUiFlag(`lesson-ref:${lessonId}`)) return 'reference'
+  return mastered ? 'reference' : 'flow'
+}
+
+function LessonModeSwitch(props) {
+  const options = [
+    { id: 'flow', label: '学习闭环', icon: 'target', hint: '按 盲听→听写→精读→跟读→回译→练习 一步步学' },
+    { id: 'reference', label: '全课资料', icon: 'book', hint: '视频、课文、单词、语法、练习都在一页' },
+  ]
+  return h('div', { className: 'nce-lesson-mode', role: 'tablist', 'aria-label': '学习方式' }, options.map((option) => h('button', {
+    key: option.id,
+    type: 'button',
+    role: 'tab',
+    'aria-selected': props.mode === option.id,
+    className: cx('nce-lesson-mode-btn', props.mode === option.id && 'is-active'),
+    title: option.hint,
+    onClick: () => props.onChange(option.id),
+  }, Icon(option.icon, 14), h('span', null, option.label))))
+}
+
 function LessonPage(props) {
   const embedded = props !== null && typeof props === 'object' && props.embedded === true
+  const renderFlow = props !== null && typeof props === 'object' && typeof props.renderFlow === 'function' ? props.renderFlow : null
   const { nav, openLesson, progress, updateLesson, go, clearLessonTab } = useNce()
   const lessonId = Number(nav.lessonId) || 0
   const lessonState = useLesson(lessonId)
@@ -75,6 +101,10 @@ function LessonPage(props) {
   const [videoOpen, setVideoOpen] = useState(() => readUiFlag(`video-open:${lessonId}`))
   const rootRef = useRef(null)
   const anchor = LessonAnchorOf(nav.tab)
+  // `loop` / `loop:<stage>` deep links (今日 → 继续学习) open the study loop at a stage.
+  const loopLink = /^loop(?::(\w+))?$/.exec(String(nav.tab ?? ''))
+  const [flowStart, setFlowStart] = useState(loopLink !== null ? loopLink[1] ?? '' : '')
+  const [mode, setModeState] = useState(() => (loopLink !== null ? 'flow' : anchor !== '' ? 'reference' : lessonModeOf(lessonId, lessonStudyOf(progress, lessonId).mastered)))
 
   const rawLesson = lessonState.data
   const lesson = rawLesson !== null && rawLesson !== undefined && Number(rawLesson.id) === lessonId ? rawLesson : null
@@ -99,6 +129,30 @@ function LessonPage(props) {
     setVideoOpen(readUiFlag(`video-open:${lessonId}`))
   }, [lessonId])
 
+  // A deep link (loop stage or anchor) decides the mode for this lesson; consuming
+  // it clears `nav.tab`, and that second pass must not undo the choice.
+  const explicitRef = useRef(0)
+  useEffect(() => {
+    if (explicitRef.current !== lessonId) explicitRef.current = 0
+    if (loopLink !== null) {
+      explicitRef.current = lessonId
+      setFlowStart(loopLink[1] ?? '')
+      setModeState('flow')
+      clearLessonTab()
+      return
+    }
+    if (anchor !== '' || explicitRef.current === lessonId) return
+    setFlowStart('')
+    setModeState(lessonModeOf(lessonId, lessonStudyOf(progress, lessonId).mastered))
+  }, [lessonId, nav.tab, progress === null])
+
+  const setMode = (next) => {
+    writeUiFlag(`lesson-flow:${lessonId}`, next === 'flow')
+    writeUiFlag(`lesson-ref:${lessonId}`, next === 'reference')
+    setModeState(next)
+  }
+  const showFlow = renderFlow !== null && mode === 'flow'
+
   const toggleVideo = (next) => {
     const value = typeof next === 'boolean' ? next : !videoOpen
     writeUiFlag(`video-open:${lessonId}`, value)
@@ -120,6 +174,8 @@ function LessonPage(props) {
   // position instead of jumping again.
   useEffect(() => {
     if (anchor === '') return undefined
+    explicitRef.current = lessonId
+    setModeState('reference')
     const timer = setTimeout(() => {
       if (readScrollOffset(`lesson:${lessonId}`) <= 0) jumpToAnchor(anchor)
       clearLessonTab()
@@ -166,6 +222,7 @@ function LessonPage(props) {
   const titleEn = String(lesson.titleEn ?? '').trim()
   const titleZh = String(lesson.titleZh ?? '').trim()
   const done = state.status === 'done'
+  const loop = lessonStudyOf(progress, lessonId)
   const stepOf = (stepId) => LESSON_STEPS.find((item) => item.id === stepId) ?? { id: stepId, label: stepId }
   const stepToggle = (stepId) => h(LessonStepToggle, {
     step: stepOf(stepId),
@@ -211,7 +268,11 @@ function LessonPage(props) {
           },
           done
             ? h(Badge, { tone: 'success' }, '已学完')
-            : h(Badge, { tone: 'brand' }, `已完成 ${state.doneSteps}/${LESSON_STEPS.length}`))))),
+            : h(Badge, { tone: 'brand' }, `闭环 ${loop.doneCount}/${loop.plan.length}`)),
+          loop.review !== null ? h('span', { className: 'nce-lesson-head-review' }, nextReviewLabel(loop.review, Date.now())) : null))),
+    renderFlow !== null ? h(LessonModeSwitch, { mode, onChange: setMode }) : null,
+    showFlow ? renderFlow(lesson, flowStart) : null,
+    showFlow ? null : h(Fragment, null,
     h(LessonAnchorBar, { onJump: jumpToAnchor }),
     actionError !== null ? h(ErrorBox, { error: actionError, title: '操作没有保存成功' }) : null,
     h(LessonSection, {
@@ -256,7 +317,7 @@ function LessonPage(props) {
     }, h('div', { className: 'nce-lesson-exercise' },
       h(LessonHomeworkChecklist, { id: lessonId, lesson }),
       h(LessonPracticeBlocks, { lesson }),
-      h(LessonExerciseTab, { key: `paper-${lessonId}`, lesson })))))
+      h(LessonExerciseTab, { key: `paper-${lessonId}`, lesson }))))))
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +365,23 @@ addCss(`
   }
   .nce-lesson-head-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; padding-top: 2px; }
   .nce-lesson-head-status { display: flex; align-items: center; gap: 6px; }
+  .nce-lesson-head-review { font-size: 11px; color: var(--dsw-alias-label-secondary, #8a8f98); }
+
+  /* 学习闭环 / 全课资料 switch under the header. */
+  .nce-lesson-mode {
+    display: inline-flex; gap: 2px; margin-top: 14px; padding: 3px;
+    border-radius: 11px; background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.1));
+  }
+  .nce-lesson-mode-btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 14px;
+    border: 0; border-radius: 8px; background: transparent; cursor: pointer;
+    color: var(--dsw-alias-label-secondary, #8a8f98); font: inherit; font-size: 12.5px; font-weight: 600;
+    transition: background .14s ease, color .14s ease;
+  }
+  .nce-lesson-mode-btn.is-active {
+    color: var(--dsw-alias-label-primary, #1f2328); background: var(--dsw-alias-bg-base, #fff);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .08);
+  }
 
   /* Sticky anchor bar: jump to video / text / words / grammar / exercise. */
   .nce-lesson-anchors {
@@ -484,6 +562,11 @@ addCss(`
 
   .nce-lesson-dialogue-row.is-clickable { cursor: pointer; }
   .nce-lesson-dialogue-row.is-clickable:hover { background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.06)); }
+  .nce-lesson-dialogue-row.is-playing {
+    background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 9%, transparent);
+    box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary, #4c8dff);
+  }
+  .nce-lesson-dialogue-row.is-playing .nce-lesson-dialogue-sound { opacity: 1; }
   .nce-lesson-video-frame-wrap {
     position: relative; width: 100%; max-width: 900px; aspect-ratio: 16 / 9;
     border-radius: 13px; overflow: hidden;

@@ -166,7 +166,7 @@ const CLIENT_DIR = path.join(root, 'src', 'client')
 const CLIENT_GENERATED_DIR = path.join(CLIENT_DIR, 'generated')
 const FRAGMENT_RE = /^(\d{2})-[\w.-]+\.js$/
 /** Pure fragments: no React, no DOM, no network, no storage. */
-const PURE_FRAGMENTS = ['01-domain.js', '10-paper-engine.js']
+const PURE_FRAGMENTS = ['01-domain.js', '10-paper-engine.js', '12-study-domain.js']
 const PURE_FORBIDDEN = [
   [/\bdocument\b/, 'DOM (document)'],
   [/\bwindow\b/, 'DOM (window)'],
@@ -197,12 +197,16 @@ const REQUIRED_CLIENT_SYMBOLS = new Set([
   'Icon', 'Btn', 'Chip', 'Section', 'Empty', 'Loading', 'ErrorBox', 'Stat', 'Bar',
   'Speaker', 'VoiceMenu', 'Badge',
   // data / lesson feature / pages / entry
+  'NCE_AUDIO_SOURCE', 'nceAudioTrack', 'playLessonLine', 'playLessonQuestion', 'LessonAudioBar',
   'BILIBILI_SOURCE', 'bilibiliEpisodes', 'bilibiliEmbedUrl', 'bilibiliPageUrl',
   'PaperBuildModel', 'PaperEvaluate', 'PaperAiRows', 'PaperWrongRows', 'PaperReadState', 'LessonExerciseTab',
   'mistakesList', 'mistakesRemove', 'mistakesSetExplain', 'mistakesSyncLesson', 'mistakesSyncPaper', 'mistakesClearLesson', 'useMistakeCount', 'MistakesPage',
   'LessonAnchorOf', 'LessonVideoSection', 'LessonTextSection', 'LessonWordsSection',
   'LessonGrammarSection', 'LessonHomeworkChecklist', 'LessonPage',
   'HomePage', 'WordsPage', 'ReviewPage', 'PhoneticsPage',
+  // study loop: stages, lesson review, today
+  'STUDY_STAGE_META', 'stagesForLesson', 'lessonStudyOf', 'lessonReviewQueue', 'compareSentence',
+  'SentenceDrill', 'ShadowDrill', 'ListenDrill', 'StudyFlow', 'TodayPage', 'RecapPage',
   'PAGES', 'NAV_ITEMS', 'Root', 'Shell', 'App', 'PanelErrorBoundary', 'NceIcon', 'inject', 'apply',
 ])
 const MAX_HAND_WRITTEN_FRAGMENT_LINES = 1500

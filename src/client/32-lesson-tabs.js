@@ -1,5 +1,5 @@
 // Layer: 32 lesson-tabs — depends on: 00-platform, 01-domain (`LessonArray`), 03-api, 04-tts,
-// 05-data, 06-store (`useNce`), 07-ui (Icon/Btn/Speaker/Badge/Empty/...).
+// 05-data, 06-store (`useNce`), 07-ui (Icon/Btn/Speaker/Badge/Empty/...), 16-audio-player.
 // The single-page lesson sections (视频 / 课文 / 单词 / 语法) and their small helpers.
 // The page shell (header, anchor bar, section layout, exercise area) is 33-lesson-page.js.
 
@@ -253,14 +253,16 @@ function LessonVideoSection(props) {
 
 function LessonDialogueLine(props) {
   const line = props.line ?? {}
+  const lessonId = Number(props.lessonId) || 0
   const speaker = String(line.speaker ?? '').trim()
   const en = String(line.en ?? '').trim()
   const zh = String(line.zh ?? '').trim()
+  const isPlaying = props.playing === true
   const speak = () => {
-    if (en !== '') playText(en)
+    if (en !== '') playLessonLine(lessonId, props.index, en, { toggle: true })
   }
   return h('div', {
-    className: cx('nce-lesson-dialogue-row', en !== '' && 'is-clickable'),
+    className: cx('nce-lesson-dialogue-row', en !== '' && 'is-clickable', isPlaying && 'is-playing'),
     role: en !== '' ? 'button' : undefined,
     tabIndex: en !== '' ? 0 : undefined,
     title: en !== '' ? '点击整句朗读' : undefined,
@@ -283,12 +285,14 @@ function LessonDialogueLine(props) {
     ? h('span', {
       className: 'nce-lesson-dialogue-sound',
       onClick: (event) => event.stopPropagation(),
-    }, h(Speaker, { text: en }))
+    }, h(Speaker, { text: en, active: isPlaying, onPlay: speak }))
     : null)
 }
 
 function LessonTextSection(props) {
   const lesson = props.lesson
+  const lessonId = Number(lesson?.id) || 0
+  const audio = useLessonAudio()
   const question = lesson.question !== null && typeof lesson.question === 'object' ? lesson.question : {}
   const dialogue = LessonArray(lesson.dialogue)
   const translation = LessonArray(lesson.translation)
@@ -298,6 +302,8 @@ function LessonTextSection(props) {
   const missingZh = dialogue.filter((line) => String(line?.zh ?? '').trim() === '').length
   // Lessons whose dialogue has no Chinese yet auto-open the reference translation.
   const [showTranslation, setShowTranslation] = useState(() => translation.length > 0 && missingZh * 2 > dialogue.length)
+  const audioHere = audio.lessonId === lessonId && audio.playing
+  const questionPlaying = audioHere && audio.mode === 'question'
 
   if (questionEn === '' && questionZh === '' && dialogue.length === 0 && translation.length === 0) {
     return h(Empty, {
@@ -308,11 +314,18 @@ function LessonTextSection(props) {
   }
 
   return h('div', { className: 'nce-lesson-text' },
+    h(LessonAudioBar, { lessonId }),
     questionEn !== '' || questionZh !== ''
       ? h('section', { className: 'nce-lesson-question nce-card' },
         h('div', { className: 'nce-lesson-question-head' },
           h('span', { className: 'nce-lesson-eyebrow' }, 'Question'),
-          questionEn !== '' ? h(Speaker, { text: questionEn }) : null),
+          questionEn !== ''
+            ? h(Speaker, {
+              text: questionEn,
+              active: questionPlaying,
+              onPlay: () => playLessonQuestion(lessonId, questionEn),
+            })
+            : null),
         questionEn !== '' ? h('p', { className: 'nce-lesson-question-en nce-en' }, questionEn) : null,
         questionZh !== '' ? h('p', { className: 'nce-lesson-question-zh' }, questionZh) : null)
       : null,
@@ -331,8 +344,10 @@ function LessonTextSection(props) {
         h('div', { className: 'nce-lesson-dialogue nce-card' },
           dialogue.map((line, index) => h(LessonDialogueLine, {
             key: index,
+            lessonId,
             line,
             index,
+            playing: audioHere && audio.lineIndex === index,
             showSpeakers,
           }))))
       : null,
@@ -455,6 +470,8 @@ function LessonNoteBlock(props) {
 
 function LessonGrammarSection(props) {
   const lesson = props.lesson
+  const lessonId = Number(lesson?.id) || 0
+  const audio = useLessonAudio()
   const textNotes = LessonArray(lesson.textNotes)
   const notes = LessonArray(lesson.notes)
 
@@ -475,12 +492,17 @@ function LessonGrammarSection(props) {
         textNotes.map((note, index) => {
           const en = String(note?.en ?? '').trim()
           const zh = String(note?.zh ?? '').trim()
+          const notePlaying = lessonId > 0 && audio.lessonId === lessonId && audio.playing && audio.mode === `note:${index}`
           return h('li', { key: index, className: 'nce-lesson-textnote' },
             h('span', { className: 'nce-lesson-textnote-num' }, String(note?.num ?? index + 1)),
             h('div', { className: 'nce-lesson-textnote-body' },
               en !== '' ? h('div', { className: 'nce-lesson-textnote-en' },
                 h('span', { className: 'nce-en' }, en),
-                h(Speaker, { text: en })) : null,
+                h(Speaker, {
+                  text: en,
+                  active: notePlaying,
+                  onPlay: () => playLessonNote(lessonId, index, en),
+                })) : null,
               zh !== '' ? h('p', { className: 'nce-lesson-textnote-zh' }, zh) : null))
         })))
       : null,

@@ -65,6 +65,7 @@ translation_cards (key TEXT PK, record_id, direction, source, translation, notes
 - `reviews` 是追加日志（每次评分一行），用于后续统计/复习曲线，目前只写不读
 - `translation_cards` 存从翻译插件自动同步的句子卡；SRS/收藏仍复用 `words` 表（key 形如 `tr:<recordId>`）
 - 被移除的翻译卡记在 `meta.translate_dismissed`（JSON），自动同步会跳过这些记录
+- 学习闭环、课文回顾、每日活跃与习惯目标整体存在 `meta.study`（JSON：`{ lessons:{<id>:{stages,scores,masteredAt,review}}, days:{YYYY-MM-DD:n}, goal:{weeklyDays,cue,action} }`），由 `src/host/domain/study.js` 的 `normalizeStudy()` 清洗；不需要新表或迁移，`progress/reset` 会一并删除
 - 旧版的 `tasks` 表与 `meta.plan` 键已不再使用：打开数据库时会清理（`tasks` 表删除、`meta.plan` 键删除）；
   旧 `progress.json` 里的 `plan` / `tasks` 字段在读取时丢弃，`streak` / `history` 保留（记忆卡复习页仍在用）
 - 翻译历史本体不复制：只在加入时快照 source/translation/notes 到卡里，原文仍由翻译插件管理

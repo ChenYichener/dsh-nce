@@ -884,7 +884,7 @@ function LessonExerciseTab(props) {
       const collected = []
       for (let start = 0; start < targets.length; start += batchSize) {
         const batch = targets.slice(start, start + batchSize)
-        const result = await api('paper/grade', { lessonId, items: batch })
+        const result = await api('paper/grade', { lessonId, items: batch, model: readPrefs().aiModel })
         const rows = Array.isArray(result?.items) ? result.items : []
         if (rows.length === 0) throw new Error('AI 老师没有返回批改结果，请重试')
         collected.push(...rows)

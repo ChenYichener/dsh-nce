@@ -1,4 +1,4 @@
-// Layer: 02 persistence — depends on: 00-platform (`clamp`, hooks) and the browser localStorage.
+// Layer: 02 persistence — depends on: 00-platform (`clamp`, `dayKey`, hooks) and the browser localStorage.
 // Local persistence adapters: last nav position, learner preferences, scroll
 // offsets and small UI flags (the panel is unmounted when you switch DSH
 // sessions, so React state alone would forget where you were).
@@ -9,24 +9,34 @@ const NAV_KEY = 'dsh-nce/nav/v1'
 const DEFAULT_PREFS = {
   rate: 140,
   autoSpeak: false,
+  useOriginalAudio: true,
+  /** Human dictionary word accent: 'us' (美音, matches NCE audio) | 'uk' (英音). */
+  dictAccent: 'us',
   newPerDay: 10,
   translationNewPerDay: 3,
   translateAutoSync: true,
   translateListOpen: false,
   voice: 'edge:en-US-AriaNeural',
+  /** `"provider/model"` for AI 批改 / 讲解; '' = 自动（DeepSeek 优先）. */
+  aiModel: '',
 }
 
-/** Restore the last visible page/lesson so switching panels keeps your place. */
+/**
+ * Restore the last visible page/lesson so switching panels keeps your place.
+ * The first open of a new day starts on 今日 instead: the day's plan is the
+ * entry point, the remembered lesson is kept for 「继续」.
+ */
 function readNav() {
-  const fallback = { page: 'home', lessonId: 0, tab: '' }
+  const fallback = { page: 'today', lessonId: 0, tab: '' }
   if (typeof window === 'undefined') return fallback
   try {
     const raw = window.localStorage.getItem(NAV_KEY)
     if (raw === null || raw === '') return fallback
     const parsed = JSON.parse(raw)
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback
-    const pages = ['home', 'words', 'mistakes', 'review', 'phonetics']
-    const page = pages.includes(parsed.page) ? parsed.page : fallback.page
+    const pages = ['today', 'home', 'recap', 'words', 'mistakes', 'review', 'phonetics']
+    const sameDay = parsed.day === dayKey(new Date())
+    const page = sameDay && pages.includes(parsed.page) ? parsed.page : fallback.page
     const lessonIdRaw = Number(parsed.lessonId)
     const lessonId = Number.isInteger(lessonIdRaw) && lessonIdRaw >= 0 && lessonIdRaw <= 144 ? lessonIdRaw : 0
     const tab = typeof parsed.tab === 'string' ? parsed.tab : ''
@@ -38,7 +48,7 @@ function readNav() {
 
 function writeNav(nav) {
   try {
-    if (typeof window !== 'undefined') window.localStorage.setItem(NAV_KEY, JSON.stringify(nav))
+    if (typeof window !== 'undefined') window.localStorage.setItem(NAV_KEY, JSON.stringify({ ...nav, day: dayKey(new Date()) }))
   } catch {
     // Best effort.
   }
@@ -206,11 +216,14 @@ function readPrefs() {
     return {
       rate: Number.isFinite(rate) ? clamp(Math.round(rate), 80, 240) : DEFAULT_PREFS.rate,
       autoSpeak: parsed.autoSpeak === true,
+      useOriginalAudio: parsed.useOriginalAudio !== false,
+      dictAccent: parsed.dictAccent === 'uk' ? 'uk' : 'us',
       newPerDay: Number.isFinite(Number(parsed.newPerDay)) ? clamp(Math.round(Number(parsed.newPerDay)), 0, 50) : DEFAULT_PREFS.newPerDay,
       translationNewPerDay: Number.isFinite(Number(parsed.translationNewPerDay)) ? clamp(Math.round(Number(parsed.translationNewPerDay)), 0, 20) : DEFAULT_PREFS.translationNewPerDay,
       translateAutoSync: parsed.translateAutoSync !== false,
       translateListOpen: parsed.translateListOpen === true,
       voice: typeof parsed.voice === 'string' && parsed.voice !== '' ? parsed.voice : DEFAULT_PREFS.voice,
+      aiModel: typeof parsed.aiModel === 'string' && /^[^/\s]+\/\S+$/.test(parsed.aiModel) ? parsed.aiModel.slice(0, 200) : '',
     }
   } catch {
     return { ...DEFAULT_PREFS }

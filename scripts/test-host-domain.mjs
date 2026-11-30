@@ -26,7 +26,18 @@ import {
   parseAiGrades,
 } from '../src/host/domain/ai-grade.js'
 import { LESSON_STEPS } from '../src/host/domain/constants.js'
+import { collectAdaptive, collectLlmText, describeFinish, emptyReplyReason, listAvailableModels, parseModelChoice, pickReasoningEffort, resolveSelection } from '../src/host/infrastructure/llm.js'
 import { emptyProgress, normalizeProgress } from '../src/host/domain/progress.js'
+import {
+  LESSON_REVIEW_DAYS,
+  firstLessonReview,
+  isLoopComplete,
+  midnightAfter,
+  normalizeStudy,
+  rateLessonReview,
+  stagesForLesson,
+  touchStreak,
+} from '../src/host/domain/study.js'
 import { DAY_MS, dueAfterDays, localDayKey, gradeCard, isDue, normalizeCard } from '../src/host/domain/srs.js'
 import {
   isWordUnlocked,
@@ -415,7 +426,122 @@ const BANK = {
 // ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
+// ---- study loop ------------------------------------------------------------
+
+{
+  const now = new Date(2026, 10, 23, 15, 0, 0).getTime()
+  equal('odd lessons run the full six-stage loop', stagesForLesson(11), ['listen', 'dictation', 'intensive', 'shadow', 'backtrans', 'exercise'])
+  equal('even (drill) lessons skip listening, shadowing and back-translation', stagesForLesson(12), ['dictation', 'intensive', 'exercise'])
+  check('loop completion follows the lesson parity', () => isLoopComplete(12, { stages: { dictation: 1, intensive: 1, exercise: 1 } })
+    && !isLoopComplete(11, { stages: { dictation: 1, intensive: 1, exercise: 1 } }))
+  equal('first lesson review is tomorrow at local midnight', firstLessonReview(now).due, midnightAfter(now, 1))
+  const good = rateLessonReview(firstLessonReview(now), 'good', now)
+  equal('good climbs one rung', [good.step, good.due], [1, midnightAfter(now, LESSON_REVIEW_DAYS[1])])
+  const easy = rateLessonReview(good, 'easy', now)
+  equal('easy skips a rung', easy.step, 3)
+  const hard = rateLessonReview(easy, 'hard', now)
+  equal('hard keeps the rung at half the interval', [hard.step, hard.due], [3, midnightAfter(now, LESSON_REVIEW_DAYS[3] / 2)])
+  const again = rateLessonReview(hard, 'again', now)
+  equal('again drops to the first rung and counts a lapse', [again.step, again.lapses, again.count], [0, 1, 4])
+  let top = firstLessonReview(now)
+  for (let index = 0; index < 20; index += 1) top = rateLessonReview(top, 'easy', now)
+  equal('the ladder tops out', top.step, LESSON_REVIEW_DAYS.length - 1)
+
+  const dirty = normalizeStudy({
+    lessons: { 3: { stages: { listen: 5, bogus: 9, dictation: -1 }, scores: { dictation: 140 } }, 999: { stages: { listen: 1 } }, x: {} , 4: {} },
+    days: { '2026-11-23': 3, nope: 4, '2026-11-22': 0 },
+    goal: { weeklyDays: 12, cue: '  坐上地铁  ', action: 42 },
+  })
+  equal('normalizeStudy keeps only valid stages and clamps scores', dirty.lessons['3'], { stages: { listen: 5 }, scores: { dictation: 100 }, masteredAt: 0, review: null })
+  equal('normalizeStudy drops out-of-range and empty lessons', Object.keys(dirty.lessons), ['3'])
+  equal('normalizeStudy keeps only positive day counts', dirty.days, { '2026-11-23': 3 })
+  equal('normalizeStudy clamps the goal', dirty.goal, { weeklyDays: 7, cue: '坐上地铁', action: '' })
+  equal('normalizeProgress always carries a study model', normalizeProgress({}).study, normalizeStudy(null))
+
+  const streak = { lastDay: '', days: 0, totalDays: 4 }
+  touchStreak(streak, now)
+  equal('a first study day starts a streak', [streak.days, streak.totalDays], [1, 4])
+  touchStreak(streak, now + 60_000)
+  equal('the same day does not double-count', streak.days, 1)
+  touchStreak(streak, now + DAY_MS)
+  equal('the next day extends the streak', streak.days, 2)
+  touchStreak(streak, now + 3 * DAY_MS)
+  equal('a missed day restarts it', streak.days, 1)
+}
+
 const failedChecks = checks.filter((item) => !item.ok)
+
+// ---- LLM finish reasons (current DSH sends objects, older hosts strings) -----
+
+equal('finish: legacy string reason', describeFinish('stop'), { finishReason: 'stop', failure: '', failureCode: '' })
+equal('finish: object stop', describeFinish({ kind: 'stop' }), { finishReason: 'stop', failure: '', failureCode: '' })
+equal('finish: error carries the provider message', describeFinish({ kind: 'error', failure: { code: 'QUOTA', message: 'Insufficient balance' } }),
+  { finishReason: 'error', failure: 'QUOTA: Insufficient balance', failureCode: 'QUOTA' })
+check('finish: an error finish is never rendered as [object Object]', () => !emptyReplyReason(describeFinish({ kind: 'error', failure: { message: 'boom' } })).includes('object'))
+equal('finish: max-tokens reads as a length limit', emptyReplyReason({ finishReason: 'max-tokens', failure: '' }), '输出超过长度上限')
+{
+  const fakeLlm = { async *stream() { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_CREDENTIAL', message: 'bad key' } } } } }
+  const collected = await collectLlmText(fakeLlm, {})
+  equal('collect: an error-only stream reports the failure', [collected.text, collected.finishReason, collected.failure], ['', 'error', 'INVALID_CREDENTIAL: bad key'])
+}
+
+
+// ---- reasoning effort must match the model (GLM has no 'off') -----------------
+equal('effort: DeepSeek keeps off', pickReasoningEffort({ reasoning: { efforts: [{ id: 'off' }, { id: 'low' }, { id: 'high' }] } }), 'off')
+equal('effort: a model without off gets its lightest level', pickReasoningEffort({ reasoning: { efforts: [{ id: 'high' }, { id: 'low' }] } }), 'low')
+equal('effort: no reasoning control → omit the field', pickReasoningEffort({}), undefined)
+equal('effort: only heavy levels → omit the field', pickReasoningEffort({ reasoning: { efforts: [{ id: 'high' }, { id: 'max' }] } }), undefined)
+{
+  const seen = []
+  const glm = {
+    async resolveModelInfo() { return { reasoning: { efforts: [{ id: 'enabled' }, { id: 'low' }] } } },
+    async *stream(options) { seen.push(options.reasoningEffort); yield { type: 'text-delta', index: 0, text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } },
+  }
+  const result = await collectAdaptive(glm, { provider: 'zai', model: 'glm', reasoningEffort: 'off' })
+  equal('adaptive: off is swapped for the model\'s lightest effort', [result.text, seen], ['ok', ['low']])
+}
+{
+  const seen = []
+  const legacy = {
+    async *stream(options) {
+      seen.push(options.reasoningEffort)
+      if (options.reasoningEffort !== undefined) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_REASONING_EFFORT', message: 'no off' } } }
+        return
+      }
+      yield { type: 'text-delta', index: 0, text: 'graded' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const result = await collectAdaptive(legacy, { provider: 'zai', model: 'glm', reasoningEffort: 'off' })
+  equal('adaptive: an unsupported effort is retried once without it', [result.text, seen], ['graded', ['off', undefined]])
+}
+
+
+// ---- model selection: learner choice → DeepSeek → profile default ------------
+{
+  const llm = {
+    listProviders: () => [{ id: 'openai' }, { id: 'deepseek' }],
+    listModels: async (provider) => (provider === 'deepseek'
+      ? [{ id: 'deepseek-v4-pro', name: 'DeepSeek-V4-Pro' }, { id: 'deepseek-flash', name: 'DeepSeek-Flash' }]
+      : [{ id: 'gpt-5.6-luna', name: 'GPT-5.6 Luna' }]),
+  }
+  equal('models: every registered model, DeepSeek first', (await listAvailableModels(llm)).map((entry) => `${entry.provider}/${entry.id}`),
+    ['deepseek/deepseek-v4-pro', 'deepseek/deepseek-flash', 'openai/gpt-5.6-luna'])
+  equal('selection: the learner\'s choice wins', await resolveSelection(llm, { provider: 'zai-coding-cn', model: 'glm-5.4' }, 'openai/gpt-5.6-luna'),
+    { provider: 'openai', model: 'gpt-5.6-luna', source: 'choice' })
+  equal('selection: no choice → DeepSeek flash, even over a registered profile default', await resolveSelection(llm, { provider: 'openai', model: 'gpt-5.6-luna' }, ''),
+    { provider: 'deepseek', model: 'deepseek-flash', source: 'deepseek' })
+  equal('selection: a choice that is no longer registered falls back to DeepSeek', (await resolveSelection(llm, {}, 'zai-coding-cn/glm-5.4')).source, 'deepseek')
+  const noDeepseek = { listProviders: () => [{ id: 'openai' }], listModels: async () => [{ id: 'gpt-5.6-luna' }] }
+  equal('selection: without DeepSeek the registered profile default is used', await resolveSelection(noDeepseek, { provider: 'openai', model: 'gpt-5.6-sol' }, ''),
+    { provider: 'openai', model: 'gpt-5.6-sol', source: 'default' })
+  equal('selection: an unregistered default falls to any model', (await resolveSelection(noDeepseek, { provider: 'zai-coding-cn', model: 'glm-5.4' }, '')).model, 'gpt-5.6-luna')
+  equal('selection: an older host without listProviders keeps the default', await resolveSelection({}, { provider: 'x', model: 'y' }, ''),
+    { provider: 'x', model: 'y', source: 'legacy' })
+  equal('choice parsing', [parseModelChoice('deepseek/deepseek-flash'), parseModelChoice('nope'), parseModelChoice('/x')], [{ provider: 'deepseek', model: 'deepseek-flash' }, null, null])
+}
+
 if (failedChecks.length > 0) {
   console.error(`test-host-domain: ${failedChecks.length} failure(s)`)
   for (const failure of failedChecks) console.error(`  ✗ ${failure.name}`)

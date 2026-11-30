@@ -366,6 +366,46 @@ await check('SQLite review log records grades', async () => {
   }
 })
 
+await check('study loop: stages bridge onto lesson steps and master the lesson', async () => {
+  const bad = await call('study/stage', { id: 2, stage: 'listen' })
+  assert.equal(bad.status, 400, 'even lessons have no blind-listening stage')
+  const first = await expectOk('study/stage', { id: 5, stage: 'dictation', score: 72 })
+  assert.equal(first.study.scores.dictation, 72)
+  assert.equal(first.mastered, false)
+  assert.ok(first.progress.lessons['5'], 'any stage starts the lesson')
+  const intensive = await expectOk('study/stage', { id: 5, stage: 'intensive' })
+  assert.equal(intensive.lesson.steps.words, true)
+  assert.equal(intensive.lesson.steps.grammar, true)
+  for (const stage of ['listen', 'shadow', 'backtrans']) await expectOk('study/stage', { id: 5, stage })
+  const last = await expectOk('study/stage', { id: 5, stage: 'exercise' })
+  assert.equal(last.mastered, true)
+  assert.equal(last.lesson.status, 'done')
+  assert.ok(last.study.review.due > Date.now(), 'first lesson review is scheduled')
+  assert.ok(Object.values(last.progress.study.days).some((count) => count > 0), 'activity is logged')
+})
+
+await check('study/review climbs the lesson ladder; again resets it', async () => {
+  const good = await expectOk('study/review', { id: 5, rating: 'good' })
+  assert.equal(good.study.review.step, 1)
+  const again = await expectOk('study/review', { id: 5, rating: 'again' })
+  assert.equal(again.study.review.step, 0)
+  assert.equal(again.study.review.lapses, 1)
+  const bad = await call('study/review', { id: 5, rating: 'meh' })
+  assert.equal(bad.status, 400)
+})
+
+await check('study/enroll staggers finished lessons; study/goal persists', async () => {
+  const data = await expectOk('study/enroll', { ids: [7, 8, 9, 5], perDay: 2 })
+  assert.deepEqual(data.enrolled, [7, 8, 9], 'already scheduled lessons are skipped')
+  const dues = data.enrolled.map((id) => data.progress.study.lessons[String(id)].review.due)
+  assert.equal(dues[0], dues[1])
+  assert.ok(dues[2] > dues[1])
+  const goal = await expectOk('study/goal', { weeklyDays: 9, cue: '坐上地铁', action: '盲听一课' })
+  assert.deepEqual(goal.goal, { weeklyDays: 7, cue: '坐上地铁', action: '盲听一课' })
+  const reread = await expectOk('progress')
+  assert.equal(reread.progress.study.goal.cue, '坐上地铁')
+})
+
 await check('progress/reset clears the store', async () => {
   const reset = await expectOk('progress/reset', { confirm: 'reset' })
   assert.equal(reset.storage, hasSqlite ? 'sqlite' : 'json')
@@ -404,10 +444,16 @@ await check('cross-site request is refused', async () => {
   assert.equal(response.status, 403)
 })
 
-await check('paper/explain is mounted but needs a default model here', async () => {
+await check('paper/explain is mounted but needs a model here', async () => {
   const response = await call('paper/explain', { prompt: 'Is this your handbag?' })
   assert.equal(response.status, 503)
-  assert.ok(String(response.json?.error ?? '').includes('默认模型'))
+  assert.ok(String(response.json?.error ?? '').includes('没有可用的 AI 模型'))
+})
+
+await check('ai/models answers without an llm service', async () => {
+  const data = await expectOk('ai/models', { model: 'deepseek/deepseek-flash' })
+  assert.deepEqual(data.models, [])
+  assert.equal(data.selected, null)
 })
 
 await check('removed plan/task operations are gone', async () => {

@@ -6,6 +6,7 @@
  *   3. the client bundle loads and renders every page (`test-client-load`)
  *   4. built-in data hygiene, IPA and OCR-junk guards (`check-data`)
  *   5. single-page lesson render (`test-lesson-page`)
+ *      + study loop / 今日 / 课文回顾 (`test-study-loop`)
  *   6. exercise-paper engine (`test-paper`)
  *   7. exercise-paper AI-grading UI (`test-paper-ui`)
  *   8. 错题本 store + page (`test-mistakes`)
@@ -49,6 +50,7 @@ const steps = [
   { name: 'client load + render', args: ['scripts/test-client-load.mjs'] },
   { name: 'data hygiene', args: ['scripts/check-data.mjs'] },
   { name: 'single-page lesson', args: ['scripts/test-lesson-page.mjs'] },
+  { name: 'study loop', args: ['scripts/test-study-loop.mjs'] },
   { name: 'exercise paper', args: ['scripts/test-paper.mjs'] },
   { name: 'paper UI', args: ['scripts/test-paper-ui.mjs'] },
   { name: 'mistake notebook', args: ['scripts/test-mistakes.mjs'] },

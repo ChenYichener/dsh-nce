@@ -1,4 +1,5 @@
-// Layer: 40 course home — depends on: 00–07 foundation, 01-domain (`LESSON_STEPS`) + 33 (`LessonPage`).
+// Layer: 40 course home — depends on: 00–07 foundation, 01-domain (`LESSON_STEPS`), 12-study-domain (`lessonStudyOf`),
+// 33 (`LessonPage`) and 35 (`StudyFlow`, handed to the lesson page as its 学习闭环 mode).
 
 // ---------------------------------------------------------------------------
 // 课程 tab, two regions: the persistent lesson list on the left and the selected
@@ -66,15 +67,18 @@ function CourseRow(props) {
     String(lesson.titleZh ?? '').trim() !== ''
       ? h('span', { className: 'nce-course-zh' }, String(lesson.titleZh).trim())
       : null,
-    h('span', { className: 'nce-course-stages', title: '单词 → 语法 → 练习' },
-      LESSON_STEPS.map((step) => {
-        const finished = state.steps !== null && state.steps !== undefined && state.steps[step.id] === true
+    h('span', { className: 'nce-course-stages', title: props.loop.plan.map((id) => STUDY_STAGE_META[id].label).join(' → ') },
+      props.loop.plan.map((stageId) => {
+        const finished = props.loop.legacyDone || props.loop.stages[stageId] === true
         return h('i', {
-          key: step.id,
+          key: stageId,
           className: cx('nce-course-stage-dot', finished && 'is-done'),
-          title: `${step.label}${finished ? ' ✓' : ''}`,
+          title: `${STUDY_STAGE_META[stageId].label}${finished ? ' ✓' : ''}`,
         })
-      }))),
+      }),
+      props.loop.review !== null && Number(props.loop.review.due) <= Date.now()
+        ? h('span', { className: 'nce-course-due' }, '待回顾')
+        : null)),
   h('select', {
     className: cx('nce-course-status', `is-${state.state}`),
     value: state.state,
@@ -99,9 +103,9 @@ function CourseWelcome() {
   return h('div', { className: 'nce-split-welcome' },
     h('div', { className: 'nce-split-welcome-eyebrow' }, 'NEW CONCEPT ENGLISH · BOOK 1'),
     h('h1', { className: 'nce-split-welcome-title' }, '新概念英语 第一册'),
-    h('p', { className: 'nce-split-welcome-text' }, `共 144 课，已学 ${done} 课。在左侧选一课开始，学完顺手把记忆卡复习一下。`),
+    h('p', { className: 'nce-split-welcome-text' }, `共 144 课，已学 ${done} 课。在左侧选一课开始，或者先看看今天该做什么。`),
     h('div', { className: 'nce-split-welcome-actions' },
-      h(Btn, { kind: 'primary', icon: 'refresh', onClick: () => go('review') }, '今日复习')))
+      h(Btn, { kind: 'primary', icon: 'target', onClick: () => go('today') }, '今日任务')))
 }
 
 function HomePage() {
@@ -237,6 +241,7 @@ function HomePage() {
                   key: lesson.id,
                   lesson,
                   state: lessonStateOf(progress, lesson.id),
+                  loop: lessonStudyOf(progress, lesson.id),
                   active: lesson.id === selectedId,
                   onOpen: () => {
                     openLesson(lesson.id)
@@ -250,7 +255,9 @@ function HomePage() {
           h(Btn, { kind: 'quiet', size: 'sm', icon: 'arrowLeft', onClick: () => setShowDetail(false) }, '课程列表'),
           h('span', { className: 'nce-split-backbar-title' },
             lessonTitle(lessons.find((lesson) => lesson.id === selectedId) ?? null))),
-        selectedId > 0 ? h(LessonPage, { embedded: true }) : h(CourseWelcome))))
+        selectedId > 0
+          ? h(LessonPage, { embedded: true, renderFlow: (lesson, startStage) => h(StudyFlow, { lesson, startStage }) })
+          : h(CourseWelcome))))
 }
 
 addCss(`
@@ -326,6 +333,10 @@ addCss(`
     background: var(--dsw-alias-bg-layer-2, rgba(127,127,127,.18));
   }
   .nce-course-stage-dot.is-done { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #4c8dff) 65%, transparent); }
+  .nce-course-due {
+    margin-left: 4px; padding: 0 5px; border-radius: 4px; font-size: 9.5px; font-weight: 650; line-height: 14px;
+    color: #b7791f; background: rgba(214, 158, 46, .14);
+  }
   /* Status dropdown: the only place a lesson's 未学习 / 学习中 / 已学习 is edited. */
   .nce-course-status {
     flex: none; height: 22px; max-width: 82px; padding: 0 2px 0 7px;

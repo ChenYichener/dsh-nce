@@ -55,8 +55,11 @@
  * @typedef {object} LlmGateway
  * @property {(ctx: object) => boolean} isAvailable Whether the host exposes an `llm` service.
  * @property {(ctx: object) => { provider: string, model: string }} currentSelection Resolved default model ('' when unset).
+ * @property {(ctx: object, choice?: string) => Promise<{ provider: string, model: string, source: string }>} selectModel The learner's `provider/model` choice, else DeepSeek, else the profile default.
+ * @property {(ctx: object) => Promise<Array<{ provider: string, id: string, name: string }>>} listModels Every registered model (DeepSeek first).
  * @property {(ctx: object, options: object) => AsyncIterable<object>} stream Raw model stream.
- * @property {(ctx: object, options: object) => Promise<{ text: string, finishReason: string }>} collect Drain one stream into plain text.
+ * @property {(ctx: object, options: object) => Promise<{ text: string, finishReason: string, failure: string }>} collect Drain one stream into plain text; `failure` carries the provider error of an `error` finish.
+ * @property {(collected: { finishReason: string, failure: string }) => string} emptyReason Learner-facing reason for an empty reply.
  * @property {(lessonId: number, items: object[], output: string, repairOutput: string, finishReason: string, repairFinishReason: string) => Promise<void>} saveFailure Persist the last failed grading output for diagnosis.
  * @property {(text: string) => string} snippet Compact one-line excerpt of model output for error messages.
  * @property {string} debugFile File the failure diagnostics are written to.

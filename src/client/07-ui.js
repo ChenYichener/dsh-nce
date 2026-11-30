@@ -22,6 +22,10 @@ const ICONS = {
     ['path', { d: 'M18.5 5.5a9 9 0 0 1 0 13' }],
   ],
   play: [['path', { d: 'm7 4 13 8-13 8V4z' }]],
+  pause: [
+    ['rect', { x: 6, y: 4, width: 4, height: 16, rx: 1 }],
+    ['rect', { x: 14, y: 4, width: 4, height: 16, rx: 1 }],
+  ],
   star: [['path', { d: 'm12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1-5.4-2.9-5.4 2.9 1-6.1L3.2 9.5l6.1-.9L12 3z' }]],
   check: [['path', { d: 'm20 6-11 11-5-5' }]],
   refresh: [
@@ -251,8 +255,11 @@ function Bar(props) {
 function Speaker(props) {
   const speaking = useSpeaking()
   const text = String(props.text ?? '').trim()
-  const active = text !== '' && speaking.playing && speaking.text === (text.length > 280 ? text.slice(0, 280) : text)
-  if (text === '') return null
+  const custom = typeof props.onPlay === 'function'
+  const active = custom
+    ? props.active === true
+    : text !== '' && speaking.playing && speaking.text === (text.length > 280 ? text.slice(0, 280) : text)
+  if (!custom && text === '') return null
   return h(Btn, {
     kind: 'quiet',
     size: props.size ?? 'sm',
@@ -262,7 +269,8 @@ function Speaker(props) {
     className: cx('nce-speaker', props.className),
     onClick: (event) => {
       event?.stopPropagation?.()
-      if (active) stopSpeech()
+      if (custom) props.onPlay()
+      else if (active) stopSpeech()
       else playText(text)
     },
   })
@@ -330,12 +338,129 @@ function VoiceMenu() {
           }, option.label))),
         h('div', { className: 'nce-voice-row' },
           h(Chip, {
+            active: prefs.useOriginalAudio,
+            title: '课文优先播放新概念原声录音，单词/音标优先播放真人词典发音',
+            onClick: () => update({ useOriginalAudio: !prefs.useOriginalAudio }),
+          }, prefs.useOriginalAudio ? '真人原声 开' : '真人原声 关'),
+          prefs.useOriginalAudio
+            ? h(Chip, {
+              active: prefs.dictAccent === 'us',
+              title: '单词与音标使用美式真人发音（与课文录音口音一致）',
+              onClick: () => update({ dictAccent: 'us' }),
+            }, '单词美音')
+            : null,
+          prefs.useOriginalAudio
+            ? h(Chip, {
+              active: prefs.dictAccent === 'uk',
+              title: '单词与音标使用英式真人发音（与课本音标一致）',
+              onClick: () => update({ dictAccent: 'uk' }),
+            }, '单词英音')
+            : null,
+          h(Chip, {
             active: prefs.autoSpeak,
             onClick: () => update({ autoSpeak: !prefs.autoSpeak }),
           }, prefs.autoSpeak ? '自动朗读 开' : '自动朗读 关')),
         h('div', { className: 'nce-voice-foot' },
-          h('span', { className: 'nce-voice-note' }, '与翻译插件同一套音色'),
+          h('span', { className: 'nce-voice-note' }, prefs.useOriginalAudio ? '课文原声 + 真人词典 · 其余走 TTS' : '与翻译插件同一套音色'),
           h(Btn, { kind: 'primary', size: 'sm', icon: 'play', onClick: preview }, '试听')))
+      : null)
+}
+
+/** Short label for a model id: drop the provider prefix noise. */
+function aiModelLabel(entry) {
+  return entry?.name || entry?.id || ''
+}
+
+/**
+ * AI 老师 model picker (批改 + 讲解). 自动 = DeepSeek first, then the profile's
+ * default model; a picked model is remembered in prefs and sent with each call.
+ */
+function AiModelMenu() {
+  const [prefs, setPrefs] = useState(readPrefs)
+  const [open, setOpen] = useState(false)
+  const [state, setState] = useState({ loading: false, models: null, selected: null, error: null })
+  const rootRef = useRef(null)
+
+  const load = (choice) => {
+    setState((previous) => ({ ...previous, loading: true, error: null }))
+    api('ai/models', { model: choice })
+      .then((result) => setState({ loading: false, models: Array.isArray(result.models) ? result.models : [], selected: result.selected ?? null, error: null }))
+      .catch((error) => setState({ loading: false, models: [], selected: null, error }))
+  }
+
+  useEffect(() => {
+    if (!open) return undefined
+    if (state.models === null) load(prefs.aiModel)
+    const onPointerDown = (event) => {
+      if (rootRef.current !== null && !rootRef.current.contains(event.target)) setOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [open])
+
+  const choose = (value) => {
+    setPrefs(writePrefs({ aiModel: value }))
+    load(value)
+  }
+
+  const models = state.models ?? []
+  const selected = state.selected
+  const resolved = selected !== null ? models.find((entry) => entry.provider === selected.provider && entry.id === selected.model) : undefined
+  const resolvedLabel = resolved !== undefined ? aiModelLabel(resolved) : selected?.model ?? ''
+  const stale = prefs.aiModel !== '' && selected !== null && selected.source !== 'choice'
+  const groups = []
+  for (const entry of models) {
+    const last = groups[groups.length - 1]
+    if (last !== undefined && last.provider === entry.provider) last.models.push(entry)
+    else groups.push({ provider: entry.provider, models: [entry] })
+  }
+
+  return h('div', { className: 'nce-voice nce-ai-model', ref: rootRef },
+    h(Btn, {
+      kind: 'quiet',
+      size: 'sm',
+      icon: 'spark',
+      active: open,
+      title: 'AI 老师用哪个模型批改和讲解',
+      onClick: () => setOpen((value) => !value),
+    }, 'AI 模型'),
+    open
+      ? h('div', { className: 'nce-voice-pop' },
+        h('div', { className: 'nce-voice-head' },
+          h('span', null, 'AI 老师模型'),
+          h('span', { className: 'nce-voice-engine' }, '练习卷批改 · 错题讲解')),
+        state.error !== null
+          ? h('p', { className: 'nce-ai-model-note is-error' }, errorMessage(state.error, '读取模型列表失败'))
+          : h('select', {
+            className: 'nce-voice-select',
+            value: prefs.aiModel,
+            disabled: state.loading && state.models === null,
+            'aria-label': 'AI 老师模型',
+            onChange: (event) => choose(event.target.value),
+          },
+          h('option', { value: '' }, '自动（DeepSeek 优先）'),
+          prefs.aiModel !== '' && !models.some((entry) => `${entry.provider}/${entry.id}` === prefs.aiModel)
+            ? h('option', { value: prefs.aiModel }, `${prefs.aiModel}（不可用）`)
+            : null,
+          groups.map((group) => h('optgroup', { key: group.provider, label: group.provider },
+            group.models.map((entry) => h('option', { key: entry.id, value: `${entry.provider}/${entry.id}` }, aiModelLabel(entry)))))),
+        h('p', { className: cx('nce-ai-model-note', stale && 'is-error') },
+          state.loading
+            ? '正在读取可用模型…'
+            : selected === null || resolvedLabel === ''
+              ? '当前没有可用的模型：先在 DSH 设置里配置一个模型。'
+              : stale
+                ? `选择的模型现在不可用，本次会用 ${resolvedLabel}。`
+                : prefs.aiModel === ''
+                  ? `当前使用：${resolvedLabel}。批改不需要深度思考，默认选快的。`
+                  : `当前使用：${resolvedLabel}`))
       : null)
 }
 

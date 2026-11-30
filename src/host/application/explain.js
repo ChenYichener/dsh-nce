@@ -29,11 +29,11 @@ export function createExplainOperations({ llmGateway, RouteError }) {
   /** content key -> { at, text }; small LRU-ish map, oldest dropped past the cap. */
   const cache = new Map()
 
-  async function llmExplain(ctx, input) {
+  async function llmExplain(ctx, input, choice) {
     const available = llmGateway.isAvailable(ctx)
-    const { provider, model } = llmGateway.currentSelection(ctx)
+    const { provider, model } = await llmGateway.selectModel(ctx, choice)
     if (!available || provider === '' || model === '') {
-      throw new RouteError(503, '当前 profile 没有可用的默认模型，无法生成 AI 讲解')
+      throw new RouteError(503, '没有可用的 AI 模型，无法生成 AI 讲解')
     }
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), EXPLAIN_TIMEOUT_MS)
@@ -50,7 +50,7 @@ export function createExplainOperations({ llmGateway, RouteError }) {
       })
       const text = aiExplainCleanText(collected.text)
       if (text === null) {
-        throw new RouteError(502, `AI 没有返回讲解内容（finish: ${collected.finishReason || 'unknown'}），请重试`)
+        throw new RouteError(502, `AI 没有返回讲解内容（${llmGateway.emptyReason(collected)}），请重试`)
       }
       return { model, text }
     } catch (error) {
@@ -63,14 +63,23 @@ export function createExplainOperations({ llmGateway, RouteError }) {
   }
 
   return {
+    /** Models the learner can pick for 批改 / 讲解, plus what "自动" resolves to right now. */
+    async models(payload, { ctx }) {
+      if (!llmGateway.isAvailable(ctx)) return { ok: true, models: [], selected: null }
+      const choice = typeof payload?.model === 'string' ? payload.model.slice(0, 200) : ''
+      const [models, selected] = await Promise.all([llmGateway.listModels(ctx), llmGateway.selectModel(ctx, choice)])
+      return { ok: true, models, selected }
+    },
+
     async explain(payload, { ctx }) {
       const input = cleanExplainPayload(payload, (status, message) => new RouteError(status, message))
-      const cacheKey = JSON.stringify(input)
+      const choice = typeof payload?.model === 'string' ? payload.model.slice(0, 200) : ''
+      const cacheKey = JSON.stringify([input, choice])
       const cached = cache.get(cacheKey)
       if (cached !== undefined && Date.now() - cached.at < EXPLAIN_CACHE_TTL_MS) {
         return { ok: true, source: 'ai', model: cached.model, text: cached.text, cached: true }
       }
-      const result = await llmExplain(ctx, input)
+      const result = await llmExplain(ctx, input, choice)
       cache.set(cacheKey, { at: Date.now(), model: result.model, text: result.text })
       while (cache.size > EXPLAIN_CACHE_MAX) {
         const oldest = cache.keys().next().value
